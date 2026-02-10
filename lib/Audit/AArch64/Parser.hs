@@ -1,0 +1,463 @@
+{-# OPTIONS_HADDOCK prune #-}
+{-# LANGUAGE OverloadedStrings #-}
+
+-- |
+-- Module: Audit.AArch64.Parser
+-- Copyright: (c) 2025 Jared Tobin
+-- License: MIT
+-- Maintainer: jared@ppad.tech
+--
+-- Parser for AArch64 assembly.
+
+module Audit.AArch64.Parser (
+    parseAsm
+  , ParseError
+  ) where
+
+import Audit.AArch64.Types
+import Control.Monad (void)
+import Data.Char (isAlphaNum, isDigit, isSpace)
+import Data.Text (Text)
+import qualified Data.Text as T
+import Data.Void (Void)
+import Text.Megaparsec
+import Text.Megaparsec.Char
+import qualified Text.Megaparsec.Char.Lexer as L
+
+type Parser = Parsec Void Text
+type ParseError = ParseErrorBundle Text Void
+
+-- | Parse assembly source into a list of lines.
+parseAsm :: Text -> Either ParseError [Line]
+parseAsm = parse (many pLine <* eof) "<asm>"
+
+-- Space consumer (skips whitespace and comments).
+sc :: Parser ()
+sc = L.space
+  space1
+  (L.skipLineComment "//")
+  (L.skipBlockComment "/*" "*/")
+
+-- Lexeme wrapper.
+lexeme :: Parser a -> Parser a
+lexeme = L.lexeme sc
+
+-- Symbol (alphanumeric + underscore + dot + dollar).
+symbol :: Text -> Parser Text
+symbol = L.symbol sc
+
+-- Parse a single line.
+pLine :: Parser Line
+pLine = do
+  pos <- getSourcePos
+  let ln = unPos (sourceLine pos)
+  skipMany (satisfy isSpace)
+  choice
+    [ pDirectiveLine ln
+    , pLabelOrInstrLine ln
+    , pEmptyLine ln
+    ]
+
+pEmptyLine :: Int -> Parser Line
+pEmptyLine ln = do
+  void (optional pComment)
+  void (optional eol)
+  pure (Line ln Nothing Nothing)
+
+pComment :: Parser ()
+pComment = do
+  void (choice [string "//", string ";", string "@"])
+  void (takeWhileP Nothing (/= '\n'))
+
+pDirectiveLine :: Int -> Parser Line
+pDirectiveLine ln = do
+  void (char '.')
+  void (takeWhileP Nothing (\c -> c /= '\n'))
+  void (optional eol)
+  pure (Line ln Nothing Nothing)
+
+pLabelOrInstrLine :: Int -> Parser Line
+pLabelOrInstrLine ln = do
+  mLabel <- optional (try pLabel)
+  skipMany (satisfy isSpace)
+  mInstr <- optional pInstr
+  skipMany (satisfy isSpace)
+  void (optional pComment)
+  void (optional eol)
+  pure (Line ln mLabel mInstr)
+
+pLabel :: Parser Text
+pLabel = lexeme $ do
+  name <- pIdentifier
+  void (char ':')
+  pure name
+
+pIdentifier :: Parser Text
+pIdentifier = do
+  c <- satisfy isIdentStart
+  cs <- takeWhileP Nothing isIdentChar
+  pure (T.cons c cs)
+  where
+    isIdentStart c = c == '_' || c == '.' || c == 'L' ||
+                     (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+    isIdentChar c = isAlphaNum c || c == '_' || c == '.' || c == '$'
+
+pInstr :: Parser Instr
+pInstr = do
+  mnem <- lexeme pMnemonic
+  parseByMnemonic mnem
+
+pMnemonic :: Parser Text
+pMnemonic = do
+  cs <- takeWhile1P Nothing isIdentChar
+  pure (T.toLower cs)
+  where
+    isIdentChar c = isAlphaNum c || c == '.'
+
+parseByMnemonic :: Text -> Parser Instr
+parseByMnemonic m = case m of
+  -- Data movement
+  "mov"  -> Mov <$> pReg <*> (pComma *> pOperand)
+  "movz" -> Movz <$> pReg <*> (pComma *> pImm) <*> optional (pComma *> pShift)
+  "movk" -> Movk <$> pReg <*> (pComma *> pImm) <*> optional (pComma *> pShift)
+  "movn" -> Movn <$> pReg <*> (pComma *> pImm) <*> optional (pComma *> pShift)
+
+  -- Arithmetic
+  "add"  -> Add <$> pReg <*> (pComma *> pReg) <*> (pComma *> pOperand)
+  "sub"  -> Sub <$> pReg <*> (pComma *> pReg) <*> (pComma *> pOperand)
+  "adds" -> Adds <$> pReg <*> (pComma *> pReg) <*> (pComma *> pOperand)
+  "subs" -> Subs <$> pReg <*> (pComma *> pReg) <*> (pComma *> pOperand)
+  "adc"  -> Adc <$> pReg <*> (pComma *> pReg) <*> (pComma *> pReg)
+  "sbc"  -> Sbc <$> pReg <*> (pComma *> pReg) <*> (pComma *> pReg)
+  "neg"  -> Neg <$> pReg <*> (pComma *> pOperand)
+  "mul"  -> Mul <$> pReg <*> (pComma *> pReg) <*> (pComma *> pReg)
+  "madd" -> Madd <$> pReg <*> (pComma *> pReg) <*> (pComma *> pReg)
+                 <*> (pComma *> pReg)
+  "msub" -> Msub <$> pReg <*> (pComma *> pReg) <*> (pComma *> pReg)
+                 <*> (pComma *> pReg)
+  "umulh" -> Umulh <$> pReg <*> (pComma *> pReg) <*> (pComma *> pReg)
+  "smulh" -> Smulh <$> pReg <*> (pComma *> pReg) <*> (pComma *> pReg)
+  "udiv" -> Udiv <$> pReg <*> (pComma *> pReg) <*> (pComma *> pReg)
+  "sdiv" -> Sdiv <$> pReg <*> (pComma *> pReg) <*> (pComma *> pReg)
+
+  -- Logical
+  "and"  -> And <$> pReg <*> (pComma *> pReg) <*> (pComma *> pOperand)
+  "orr"  -> Orr <$> pReg <*> (pComma *> pReg) <*> (pComma *> pOperand)
+  "eor"  -> Eor <$> pReg <*> (pComma *> pReg) <*> (pComma *> pOperand)
+  "bic"  -> Bic <$> pReg <*> (pComma *> pReg) <*> (pComma *> pOperand)
+  "mvn"  -> Mvn <$> pReg <*> (pComma *> pOperand)
+  "tst"  -> Tst <$> pReg <*> (pComma *> pOperand)
+
+  -- Shifts
+  "lsl"  -> Lsl <$> pReg <*> (pComma *> pReg) <*> (pComma *> pOperand)
+  "lsr"  -> Lsr <$> pReg <*> (pComma *> pReg) <*> (pComma *> pOperand)
+  "asr"  -> Asr <$> pReg <*> (pComma *> pReg) <*> (pComma *> pOperand)
+  "ror"  -> Ror <$> pReg <*> (pComma *> pReg) <*> (pComma *> pOperand)
+
+  -- Bit manipulation
+  "ubfx" -> Ubfx <$> pReg <*> (pComma *> pReg) <*> (pComma *> pInt)
+                 <*> (pComma *> pInt)
+  "sbfx" -> Sbfx <$> pReg <*> (pComma *> pReg) <*> (pComma *> pInt)
+                 <*> (pComma *> pInt)
+  "bfi"  -> Bfi <$> pReg <*> (pComma *> pReg) <*> (pComma *> pInt)
+                <*> (pComma *> pInt)
+  "extr" -> Extr <$> pReg <*> (pComma *> pReg) <*> (pComma *> pReg)
+                 <*> (pComma *> pInt)
+
+  -- Address generation
+  "adr"  -> Adr <$> pReg <*> (pComma *> pSymbolRef)
+  "adrp" -> Adrp <$> pReg <*> (pComma *> pSymbolRef)
+
+  -- Load/Store
+  "ldr"  -> Ldr <$> pReg <*> (pComma *> pAddrMode)
+  "ldrb" -> Ldrb <$> pReg <*> (pComma *> pAddrMode)
+  "ldrh" -> Ldrh <$> pReg <*> (pComma *> pAddrMode)
+  "ldrsb" -> Ldrsb <$> pReg <*> (pComma *> pAddrMode)
+  "ldrsh" -> Ldrsh <$> pReg <*> (pComma *> pAddrMode)
+  "ldrsw" -> Ldrsw <$> pReg <*> (pComma *> pAddrMode)
+  "str"  -> Str <$> pReg <*> (pComma *> pAddrMode)
+  "strb" -> Strb <$> pReg <*> (pComma *> pAddrMode)
+  "strh" -> Strh <$> pReg <*> (pComma *> pAddrMode)
+  "ldp"  -> Ldp <$> pReg <*> (pComma *> pReg) <*> (pComma *> pAddrMode)
+  "stp"  -> Stp <$> pReg <*> (pComma *> pReg) <*> (pComma *> pAddrMode)
+
+  -- Compare and select
+  "cmp"  -> Cmp <$> pReg <*> (pComma *> pOperand)
+  "cmn"  -> Cmn <$> pReg <*> (pComma *> pOperand)
+  "csel" -> Csel <$> pReg <*> (pComma *> pReg) <*> (pComma *> pReg)
+                 <*> (pComma *> pCondCode)
+  "csinc" -> Csinc <$> pReg <*> (pComma *> pReg) <*> (pComma *> pReg)
+                   <*> (pComma *> pCondCode)
+  "csinv" -> Csinv <$> pReg <*> (pComma *> pReg) <*> (pComma *> pReg)
+                   <*> (pComma *> pCondCode)
+  "csneg" -> Csneg <$> pReg <*> (pComma *> pReg) <*> (pComma *> pReg)
+                   <*> (pComma *> pCondCode)
+  "cset" -> Cset <$> pReg <*> (pComma *> pCondCode)
+  "cinc" -> Cinc <$> pReg <*> (pComma *> pReg) <*> (pComma *> pCondCode)
+
+  -- Branches
+  "b"    -> B <$> pSymbolRef
+  "b.eq" -> BCond "eq" <$> pSymbolRef
+  "b.ne" -> BCond "ne" <$> pSymbolRef
+  "b.lt" -> BCond "lt" <$> pSymbolRef
+  "b.le" -> BCond "le" <$> pSymbolRef
+  "b.gt" -> BCond "gt" <$> pSymbolRef
+  "b.ge" -> BCond "ge" <$> pSymbolRef
+  "b.hi" -> BCond "hi" <$> pSymbolRef
+  "b.hs" -> BCond "hs" <$> pSymbolRef
+  "b.lo" -> BCond "lo" <$> pSymbolRef
+  "b.ls" -> BCond "ls" <$> pSymbolRef
+  "b.mi" -> BCond "mi" <$> pSymbolRef
+  "b.pl" -> BCond "pl" <$> pSymbolRef
+  "b.vs" -> BCond "vs" <$> pSymbolRef
+  "b.vc" -> BCond "vc" <$> pSymbolRef
+  "b.cc" -> BCond "cc" <$> pSymbolRef
+  "b.cs" -> BCond "cs" <$> pSymbolRef
+  "bl"   -> Bl <$> pSymbolRef
+  "blr"  -> Blr <$> pReg
+  "br"   -> Br <$> pReg
+  "ret"  -> Ret <$> optional pReg
+  "cbz"  -> Cbz <$> pReg <*> (pComma *> pSymbolRef)
+  "cbnz" -> Cbnz <$> pReg <*> (pComma *> pSymbolRef)
+  "tbz"  -> Tbz <$> pReg <*> (pComma *> pInt) <*> (pComma *> pSymbolRef)
+  "tbnz" -> Tbnz <$> pReg <*> (pComma *> pInt) <*> (pComma *> pSymbolRef)
+
+  -- System
+  "nop"  -> pure Nop
+  "svc"  -> Svc <$> pImm
+
+  -- Fallback: store as Other
+  _      -> Other m <$> pRemainingOperands
+
+pRemainingOperands :: Parser [Text]
+pRemainingOperands = do
+  rest <- takeWhileP Nothing (\c -> c /= '\n' && c /= ';' && c /= '/')
+  let trimmed = T.strip rest
+  if T.null trimmed
+    then pure []
+    else pure (map T.strip (T.splitOn "," trimmed))
+
+pComma :: Parser ()
+pComma = void (lexeme (char ','))
+
+pReg :: Parser Reg
+pReg = lexeme $ choice
+  [ pXReg, pWReg, pDReg, pSReg, pQReg, pSpecialReg ]
+
+pXReg :: Parser Reg
+pXReg = do
+  void (char' 'x')
+  n <- L.decimal
+  case n :: Int of
+    0  -> pure X0;  1  -> pure X1;  2  -> pure X2;  3  -> pure X3
+    4  -> pure X4;  5  -> pure X5;  6  -> pure X6;  7  -> pure X7
+    8  -> pure X8;  9  -> pure X9;  10 -> pure X10; 11 -> pure X11
+    12 -> pure X12; 13 -> pure X13; 14 -> pure X14; 15 -> pure X15
+    16 -> pure X16; 17 -> pure X17; 18 -> pure X18; 19 -> pure X19
+    20 -> pure X20; 21 -> pure X21; 22 -> pure X22; 23 -> pure X23
+    24 -> pure X24; 25 -> pure X25; 26 -> pure X26; 27 -> pure X27
+    28 -> pure X28; 29 -> pure X29; 30 -> pure X30
+    _  -> fail "invalid x register number"
+
+pWReg :: Parser Reg
+pWReg = do
+  void (char' 'w')
+  n <- L.decimal
+  case n :: Int of
+    0  -> pure W0;  1  -> pure W1;  2  -> pure W2;  3  -> pure W3
+    4  -> pure W4;  5  -> pure W5;  6  -> pure W6;  7  -> pure W7
+    8  -> pure W8;  9  -> pure W9;  10 -> pure W10; 11 -> pure W11
+    12 -> pure W12; 13 -> pure W13; 14 -> pure W14; 15 -> pure W15
+    16 -> pure W16; 17 -> pure W17; 18 -> pure W18; 19 -> pure W19
+    20 -> pure W20; 21 -> pure W21; 22 -> pure W22; 23 -> pure W23
+    24 -> pure W24; 25 -> pure W25; 26 -> pure W26; 27 -> pure W27
+    28 -> pure W28; 29 -> pure W29; 30 -> pure W30
+    _  -> fail "invalid w register number"
+
+pDReg :: Parser Reg
+pDReg = do
+  void (char' 'd')
+  n <- L.decimal
+  case n :: Int of
+    0  -> pure D0;  1  -> pure D1;  2  -> pure D2;  3  -> pure D3
+    4  -> pure D4;  5  -> pure D5;  6  -> pure D6;  7  -> pure D7
+    8  -> pure D8;  9  -> pure D9;  10 -> pure D10; 11 -> pure D11
+    12 -> pure D12; 13 -> pure D13; 14 -> pure D14; 15 -> pure D15
+    16 -> pure D16; 17 -> pure D17; 18 -> pure D18; 19 -> pure D19
+    20 -> pure D20; 21 -> pure D21; 22 -> pure D22; 23 -> pure D23
+    24 -> pure D24; 25 -> pure D25; 26 -> pure D26; 27 -> pure D27
+    28 -> pure D28; 29 -> pure D29; 30 -> pure D30; 31 -> pure D31
+    _  -> fail "invalid d register number"
+
+pSReg :: Parser Reg
+pSReg = do
+  void (char' 's')
+  n <- L.decimal
+  case n :: Int of
+    0  -> pure S0;  1  -> pure S1;  2  -> pure S2;  3  -> pure S3
+    4  -> pure S4;  5  -> pure S5;  6  -> pure S6;  7  -> pure S7
+    8  -> pure S8;  9  -> pure S9;  10 -> pure S10; 11 -> pure S11
+    12 -> pure S12; 13 -> pure S13; 14 -> pure S14; 15 -> pure S15
+    16 -> pure S16; 17 -> pure S17; 18 -> pure S18; 19 -> pure S19
+    20 -> pure S20; 21 -> pure S21; 22 -> pure S22; 23 -> pure S23
+    24 -> pure S24; 25 -> pure S25; 26 -> pure S26; 27 -> pure S27
+    28 -> pure S28; 29 -> pure S29; 30 -> pure S30; 31 -> pure S31
+    _  -> fail "invalid s register number"
+
+pQReg :: Parser Reg
+pQReg = do
+  void (char' 'q')
+  n <- L.decimal
+  case n :: Int of
+    0  -> pure Q0;  1  -> pure Q1;  2  -> pure Q2;  3  -> pure Q3
+    4  -> pure Q4;  5  -> pure Q5;  6  -> pure Q6;  7  -> pure Q7
+    8  -> pure Q8;  9  -> pure Q9;  10 -> pure Q10; 11 -> pure Q11
+    12 -> pure Q12; 13 -> pure Q13; 14 -> pure Q14; 15 -> pure Q15
+    16 -> pure Q16; 17 -> pure Q17; 18 -> pure Q18; 19 -> pure Q19
+    20 -> pure Q20; 21 -> pure Q21; 22 -> pure Q22; 23 -> pure Q23
+    24 -> pure Q24; 25 -> pure Q25; 26 -> pure Q26; 27 -> pure Q27
+    28 -> pure Q28; 29 -> pure Q29; 30 -> pure Q30; 31 -> pure Q31
+    _  -> fail "invalid q register number"
+
+pSpecialReg :: Parser Reg
+pSpecialReg = choice
+  [ SP  <$ string' "sp"
+  , XZR <$ string' "xzr"
+  , WZR <$ string' "wzr"
+  , X29 <$ string' "fp"   -- fp is alias for x29
+  , X30 <$ string' "lr"   -- lr is alias for x30
+  ]
+
+pOperand :: Parser Operand
+pOperand = choice
+  [ try (OpAddr <$> pAddrMode)
+  , try pShiftedRegOp
+  , OpImm <$> pImm
+  , OpReg <$> pReg
+  , OpLabel <$> pSymbolRef
+  ]
+
+pShiftedRegOp :: Parser Operand
+pShiftedRegOp = do
+  r <- pReg
+  pComma
+  sh <- pShift
+  pure (OpShiftedReg r sh)
+
+pImm :: Parser Integer
+pImm = lexeme $ do
+  void (optional (char '#'))
+  signed L.decimal
+
+signed :: Parser Integer -> Parser Integer
+signed p = do
+  neg <- optional (char '-')
+  n <- p
+  case neg of
+    Just _  -> pure (negate n)
+    Nothing -> pure n
+
+pInt :: Parser Int
+pInt = lexeme $ do
+  void (optional (char '#'))
+  fromInteger <$> signed L.decimal
+
+pShift :: Parser Shift
+pShift = lexeme $ choice
+  [ LSL <$> (string' "lsl" *> sc *> pShiftAmt)
+  , LSR <$> (string' "lsr" *> sc *> pShiftAmt)
+  , ASR <$> (string' "asr" *> sc *> pShiftAmt)
+  ]
+
+pShiftAmt :: Parser Int
+pShiftAmt = do
+  void (optional (char '#'))
+  fromInteger <$> L.decimal
+
+pSymbolRef :: Parser Text
+pSymbolRef = lexeme $ do
+  -- Handle =literal, @PAGE, @PAGEOFF suffixes, etc.
+  prefix <- optional (char '=')
+  name <- pIdentifier
+  suffix <- optional pSymbolSuffix
+  let base = maybe name (T.cons '=') prefix <> name
+  pure (maybe base (base <>) suffix)
+
+pSymbolSuffix :: Parser Text
+pSymbolSuffix = do
+  void (char '@')
+  suf <- takeWhile1P Nothing isAlphaNum
+  pure (T.cons '@' suf)
+
+pCondCode :: Parser Text
+pCondCode = lexeme $ takeWhile1P Nothing isAlphaNum
+
+pAddrMode :: Parser AddrMode
+pAddrMode = choice
+  [ try pLiteralAddr
+  , pBracketAddr
+  ]
+
+pLiteralAddr :: Parser AddrMode
+pLiteralAddr = Literal <$> (char '=' *> pIdentifier)
+
+pBracketAddr :: Parser AddrMode
+pBracketAddr = lexeme $ do
+  void (char '[')
+  sc
+  base <- pReg
+  sc
+  mode <- optional (pComma *> pAddrModeRest base)
+  sc
+  void (char ']')
+  -- Check for pre/post index
+  postIdx <- optional pPostIndex
+  case (mode, postIdx) of
+    (Nothing, Nothing) -> pure (BaseImm base 0)
+    (Nothing, Just imm) -> pure (PostIndex base imm)
+    (Just (Left imm, True), Nothing) -> pure (PreIndex base imm)
+    (Just (Left imm, False), Nothing) -> pure (BaseImm base imm)
+    (Just (Right (r, Nothing), _), Nothing) -> pure (BaseReg base r)
+    (Just (Right (r, Just (Left sh)), _), Nothing) -> pure (BaseRegShift base r sh)
+    (Just (Right (r, Just (Right ext)), _), Nothing) -> pure (BaseRegExtend base r ext)
+    _ -> fail "invalid addressing mode"
+
+pAddrModeRest :: Reg -> Parser (Either Integer (Reg, Maybe (Either Shift Extend)), Bool)
+pAddrModeRest _ = do
+  choice
+    [ try pImmOffset
+    , pRegOffset
+    ]
+
+pImmOffset :: Parser (Either Integer (Reg, Maybe (Either Shift Extend)), Bool)
+pImmOffset = do
+  imm <- pImm
+  preIdx <- optional (char '!')
+  pure (Left imm, maybe False (const True) preIdx)
+
+pRegOffset :: Parser (Either Integer (Reg, Maybe (Either Shift Extend)), Bool)
+pRegOffset = do
+  r <- pReg
+  modifier <- optional (pComma *> pShiftOrExtend)
+  pure (Right (r, modifier), False)
+
+pShiftOrExtend :: Parser (Either Shift Extend)
+pShiftOrExtend = choice
+  [ Left <$> pShift
+  , Right <$> pExtend
+  ]
+
+pExtend :: Parser Extend
+pExtend = lexeme $ choice
+  [ UXTW <$ string' "uxtw"
+  , SXTW <$ string' "sxtw"
+  , UXTX <$ string' "uxtx"
+  , SXTX <$ string' "sxtx"
+  ]
+
+pPostIndex :: Parser Integer
+pPostIndex = do
+  sc
+  void (char ',')
+  sc
+  pImm

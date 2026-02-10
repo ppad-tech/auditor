@@ -1,0 +1,168 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+module Main where
+
+import Audit.AArch64
+import Audit.AArch64.Parser
+import Audit.AArch64.Taint
+import Audit.AArch64.Types
+import Data.Text (Text)
+import qualified Data.Text as T
+import Test.Tasty
+import Test.Tasty.HUnit
+
+main :: IO ()
+main = defaultMain $ testGroup "ppad-auditor" [
+    parserTests
+  , taintTests
+  , auditTests
+  ]
+
+-- Parser tests
+
+parserTests :: TestTree
+parserTests = testGroup "Parser" [
+    testCase "parse label" $ do
+      let src = "foo:\n"
+      case parseAsm src of
+        Left _ -> assertFailure "parse failed"
+        Right lns -> do
+          assertEqual "line count" 1 (length lns)
+          assertEqual "label" (Just "foo") (lineLabel (head lns))
+
+  , testCase "parse ldr base+imm" $ do
+      let src = "ldr x0, [x20, #8]\n"
+      case parseAsm src of
+        Left _ -> assertFailure "parse failed"
+        Right lns -> case lineInstr (head lns) of
+          Just (Ldr X0 (BaseImm X20 8)) -> pure ()
+          other -> assertFailure $ "unexpected: " ++ show other
+
+  , testCase "parse str base+reg" $ do
+      let src = "str x1, [x21, x2]\n"
+      case parseAsm src of
+        Left _ -> assertFailure "parse failed"
+        Right lns -> case lineInstr (head lns) of
+          Just (Str X1 (BaseReg X21 X2)) -> pure ()
+          other -> assertFailure $ "unexpected: " ++ show other
+
+  , testCase "parse add" $ do
+      let src = "add x0, x1, x2\n"
+      case parseAsm src of
+        Left _ -> assertFailure "parse failed"
+        Right lns -> case lineInstr (head lns) of
+          Just (Add X0 X1 (OpReg X2)) -> pure ()
+          other -> assertFailure $ "unexpected: " ++ show other
+
+  , testCase "parse adrp" $ do
+      let src = "adrp x5, _symbol@PAGE\n"
+      case parseAsm src of
+        Left _ -> assertFailure "parse failed"
+        Right lns -> case lineInstr (head lns) of
+          Just (Adrp X5 _) -> pure ()
+          other -> assertFailure $ "unexpected: " ++ show other
+
+  , testCase "skip directives" $ do
+      let src = ".section __TEXT\n.globl _foo\n_foo:\n  ret\n"
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> do
+          -- Should have 4 lines, first two are directives (no instr)
+          let instrs = filter ((/= Nothing) . lineInstr) lns
+          assertEqual "instruction count" 1 (length instrs)
+  ]
+
+-- Taint tests
+
+taintTests :: TestTree
+taintTests = testGroup "Taint" [
+    testCase "public roots" $ do
+      let st = initTaintState
+      assertEqual "X20 is public" Public (getTaint X20 st)
+      assertEqual "X21 is public" Public (getTaint X21 st)
+      assertEqual "SP is public" Public (getTaint SP st)
+
+  , testCase "unknown register" $ do
+      let st = initTaintState
+      assertEqual "X0 is unknown" Unknown (getTaint X0 st)
+
+  , testCase "mov propagates taint" $ do
+      let st = initTaintState
+          l = Line 1 Nothing (Just (Mov X0 (OpReg X20)))
+          st' = analyzeLine l st
+      assertEqual "X0 becomes public" Public (getTaint X0 st')
+
+  , testCase "add joins taints" $ do
+      let st = initTaintState
+          -- X0 = X20 (public) + X1 (unknown) -> unknown
+          l = Line 1 Nothing (Just (Add X0 X20 (OpReg X1)))
+          st' = analyzeLine l st
+      assertEqual "result is public" Public (getTaint X0 st')
+
+  , testCase "load makes unknown" $ do
+      let st = initTaintState
+          l = Line 1 Nothing (Just (Ldr X0 (BaseImm X20 0)))
+          st' = analyzeLine l st
+      assertEqual "loaded value is unknown" Unknown (getTaint X0 st')
+  ]
+
+-- Audit tests
+
+auditTests :: TestTree
+auditTests = testGroup "Audit" [
+    testCase "good: public base" $ do
+      let src = T.unlines
+            [ "foo:"
+            , "  ldr x0, [x20, #8]"
+            , "  str x0, [x21]"
+            , "  ret"
+            ]
+      case audit "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
+
+  , testCase "bad: unknown base" $ do
+      let src = T.unlines
+            [ "foo:"
+            , "  ldr x0, [x0]"
+            , "  ret"
+            ]
+      case audit "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> do
+          assertEqual "one violation" 1 (length (arViolations ar))
+          case arViolations ar of
+            [v] -> case vReason v of
+              UnknownBase X0 -> pure ()
+              other -> assertFailure $ "wrong reason: " ++ show other
+            _ -> assertFailure "expected one violation"
+
+  , testCase "bad: secret-derived index" $ do
+      let src = T.unlines
+            [ "foo:"
+            , "  ldr x0, [x20]"      -- x0 = unknown (loaded value)
+            , "  ldr x1, [x21, x0]"  -- x0 as index -> violation
+            , "  ret"
+            ]
+      case audit "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> do
+          assertEqual "one violation" 1 (length (arViolations ar))
+          case arViolations ar of
+            [v] -> case vReason v of
+              UnknownIndex X0 -> pure ()
+              other -> assertFailure $ "wrong reason: " ++ show other
+            _ -> assertFailure "expected one violation"
+
+  , testCase "good: adrp+add pattern" $ do
+      let src = T.unlines
+            [ "foo:"
+            , "  adrp x8, _const@PAGE"
+            , "  add x8, x8, _const@PAGEOFF"
+            , "  ldr x0, [x8]"
+            , "  ret"
+            ]
+      case audit "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
+  ]

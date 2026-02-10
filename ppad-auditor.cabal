@@ -1,0 +1,67 @@
+cabal-version:      3.0
+name:               ppad-auditor
+version:            0.1.0
+synopsis:           AArch64 constant-time memory access auditor
+license:            MIT
+license-file:       LICENSE
+author:             Jared Tobin
+maintainer:         jared@ppad.tech
+category:           Development
+build-type:         Simple
+tested-with:        GHC == 9.10.3
+description:
+  Static analyzer for AArch64 GHC+LLVM assembly that enforces a strict
+  memory-access policy (public base register + constant offset) to help
+  verify constant-time properties.
+
+source-repository head
+  type:     git
+  location: git.ppad.tech/auditor.git
+
+library
+  default-language: Haskell2010
+  hs-source-dirs:   lib
+  ghc-options:
+      -Wall
+  exposed-modules:
+      Audit.AArch64
+      Audit.AArch64.Types
+      Audit.AArch64.Parser
+      Audit.AArch64.CFG
+      Audit.AArch64.Taint
+      Audit.AArch64.Check
+  build-depends:
+      base >= 4.9 && < 5
+    , bytestring >= 0.9 && < 0.13
+    , containers >= 0.6 && < 0.8
+    , megaparsec >= 9.0 && < 10
+    , text >= 1.2 && < 2.2
+    , aeson >= 2.0 && < 2.3
+
+executable auditor
+  default-language: Haskell2010
+  hs-source-dirs:   app
+  main-is:          Main.hs
+  ghc-options:
+      -Wall -O2 -threaded
+  build-depends:
+      base
+    , bytestring
+    , optparse-applicative >= 0.16 && < 0.19
+    , ppad-auditor
+    , text
+
+test-suite auditor-tests
+  type:                exitcode-stdio-1.0
+  default-language:    Haskell2010
+  hs-source-dirs:      test
+  main-is:             Main.hs
+  ghc-options:
+    -rtsopts -Wall -O2
+  build-depends:
+      base
+    , bytestring
+    , ppad-auditor
+    , tasty
+    , tasty-hunit
+    , text

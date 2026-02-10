@@ -1,0 +1,271 @@
+{-# OPTIONS_HADDOCK prune #-}
+{-# LANGUAGE DeriveGeneric #-}
+{-# LANGUAGE OverloadedStrings #-}
+
+-- |
+-- Module: Audit.AArch64.Types
+-- Copyright: (c) 2025 Jared Tobin
+-- License: MIT
+-- Maintainer: jared@ppad.tech
+--
+-- Core types for AArch64 assembly analysis.
+
+module Audit.AArch64.Types (
+    -- * Registers
+    Reg(..)
+  , regName
+
+    -- * Operands and addressing
+  , Shift(..)
+  , Extend(..)
+  , Operand(..)
+  , AddrMode(..)
+
+    -- * Instructions
+  , Instr(..)
+  , Line(..)
+
+    -- * Taint lattice
+  , Taint(..)
+  , joinTaint
+
+    -- * Analysis results
+  , Violation(..)
+  , ViolationReason(..)
+  ) where
+
+import Data.Aeson (ToJSON(..), (.=), object)
+import Data.Text (Text)
+import qualified Data.Text as T
+import GHC.Generics (Generic)
+
+-- | AArch64 registers (64-bit, 32-bit views, and SIMD).
+data Reg
+  -- 64-bit general purpose
+  = X0  | X1  | X2  | X3  | X4  | X5  | X6  | X7
+  | X8  | X9  | X10 | X11 | X12 | X13 | X14 | X15
+  | X16 | X17 | X18 | X19 | X20 | X21 | X22 | X23
+  | X24 | X25 | X26 | X27 | X28 | X29 | X30
+  -- 32-bit views
+  | W0  | W1  | W2  | W3  | W4  | W5  | W6  | W7
+  | W8  | W9  | W10 | W11 | W12 | W13 | W14 | W15
+  | W16 | W17 | W18 | W19 | W20 | W21 | W22 | W23
+  | W24 | W25 | W26 | W27 | W28 | W29 | W30
+  -- Special
+  | SP   -- ^ Stack pointer
+  | XZR  -- ^ Zero register (64-bit)
+  | WZR  -- ^ Zero register (32-bit)
+  -- SIMD/FP (64-bit double)
+  | D0  | D1  | D2  | D3  | D4  | D5  | D6  | D7
+  | D8  | D9  | D10 | D11 | D12 | D13 | D14 | D15
+  | D16 | D17 | D18 | D19 | D20 | D21 | D22 | D23
+  | D24 | D25 | D26 | D27 | D28 | D29 | D30 | D31
+  -- SIMD/FP (32-bit single)
+  | S0  | S1  | S2  | S3  | S4  | S5  | S6  | S7
+  | S8  | S9  | S10 | S11 | S12 | S13 | S14 | S15
+  | S16 | S17 | S18 | S19 | S20 | S21 | S22 | S23
+  | S24 | S25 | S26 | S27 | S28 | S29 | S30 | S31
+  -- SIMD/FP (128-bit quad)
+  | Q0  | Q1  | Q2  | Q3  | Q4  | Q5  | Q6  | Q7
+  | Q8  | Q9  | Q10 | Q11 | Q12 | Q13 | Q14 | Q15
+  | Q16 | Q17 | Q18 | Q19 | Q20 | Q21 | Q22 | Q23
+  | Q24 | Q25 | Q26 | Q27 | Q28 | Q29 | Q30 | Q31
+  deriving (Eq, Ord, Show, Generic)
+
+instance ToJSON Reg where
+  toJSON = toJSON . regName
+
+-- | Canonical lowercase register name.
+regName :: Reg -> Text
+regName r = T.toLower (T.pack (show r))
+
+-- | Shift operations for indexed addressing.
+data Shift
+  = LSL !Int  -- ^ Logical shift left
+  | LSR !Int  -- ^ Logical shift right
+  | ASR !Int  -- ^ Arithmetic shift right
+  deriving (Eq, Show, Generic)
+
+instance ToJSON Shift
+
+-- | Extend operations.
+data Extend
+  = UXTW  -- ^ Unsigned extend word
+  | SXTW  -- ^ Signed extend word
+  | UXTX  -- ^ Unsigned extend doubleword
+  | SXTX  -- ^ Signed extend doubleword
+  deriving (Eq, Show, Generic)
+
+instance ToJSON Extend
+
+-- | Instruction operand.
+data Operand
+  = OpReg !Reg                     -- ^ Register operand
+  | OpImm !Integer                 -- ^ Immediate value
+  | OpShiftedReg !Reg !Shift       -- ^ Shifted register
+  | OpExtendedReg !Reg !Extend     -- ^ Extended register
+  | OpLabel !Text                  -- ^ Label reference
+  | OpAddr !AddrMode               -- ^ Memory address
+  deriving (Eq, Show, Generic)
+
+instance ToJSON Operand
+
+-- | Memory addressing modes.
+data AddrMode
+  = BaseImm !Reg !Integer           -- ^ [xN, #imm] or [xN]
+  | BaseReg !Reg !Reg               -- ^ [xN, xM]
+  | BaseRegShift !Reg !Reg !Shift   -- ^ [xN, xM, lsl #k]
+  | BaseRegExtend !Reg !Reg !Extend -- ^ [xN, xM, sxtw]
+  | PreIndex !Reg !Integer          -- ^ [xN, #imm]!
+  | PostIndex !Reg !Integer         -- ^ [xN], #imm
+  | Literal !Text                   -- ^ =label or PC-relative
+  deriving (Eq, Show, Generic)
+
+instance ToJSON AddrMode
+
+-- | Parsed assembly instruction.
+data Instr
+  -- Data movement
+  = Mov !Reg !Operand
+  | Movz !Reg !Integer !(Maybe Shift)
+  | Movk !Reg !Integer !(Maybe Shift)
+  | Movn !Reg !Integer !(Maybe Shift)
+  -- Arithmetic
+  | Add !Reg !Reg !Operand
+  | Sub !Reg !Reg !Operand
+  | Adds !Reg !Reg !Operand
+  | Subs !Reg !Reg !Operand
+  | Adc !Reg !Reg !Reg
+  | Sbc !Reg !Reg !Reg
+  | Neg !Reg !Operand
+  | Mul !Reg !Reg !Reg
+  | Madd !Reg !Reg !Reg !Reg
+  | Msub !Reg !Reg !Reg !Reg
+  | Umulh !Reg !Reg !Reg
+  | Smulh !Reg !Reg !Reg
+  | Udiv !Reg !Reg !Reg
+  | Sdiv !Reg !Reg !Reg
+  -- Logical
+  | And !Reg !Reg !Operand
+  | Orr !Reg !Reg !Operand
+  | Eor !Reg !Reg !Operand
+  | Bic !Reg !Reg !Operand
+  | Mvn !Reg !Operand
+  | Tst !Reg !Operand
+  -- Shifts
+  | Lsl !Reg !Reg !Operand
+  | Lsr !Reg !Reg !Operand
+  | Asr !Reg !Reg !Operand
+  | Ror !Reg !Reg !Operand
+  -- Bit manipulation
+  | Ubfx !Reg !Reg !Int !Int
+  | Sbfx !Reg !Reg !Int !Int
+  | Bfi !Reg !Reg !Int !Int
+  | Extr !Reg !Reg !Reg !Int
+  -- Address generation
+  | Adr !Reg !Text
+  | Adrp !Reg !Text
+  -- Load/Store
+  | Ldr !Reg !AddrMode
+  | Ldrb !Reg !AddrMode
+  | Ldrh !Reg !AddrMode
+  | Ldrsb !Reg !AddrMode
+  | Ldrsh !Reg !AddrMode
+  | Ldrsw !Reg !AddrMode
+  | Str !Reg !AddrMode
+  | Strb !Reg !AddrMode
+  | Strh !Reg !AddrMode
+  | Ldp !Reg !Reg !AddrMode
+  | Stp !Reg !Reg !AddrMode
+  -- Compare and select
+  | Cmp !Reg !Operand
+  | Cmn !Reg !Operand
+  | Csel !Reg !Reg !Reg !Text  -- condition code
+  | Csinc !Reg !Reg !Reg !Text
+  | Csinv !Reg !Reg !Reg !Text
+  | Csneg !Reg !Reg !Reg !Text
+  | Cset !Reg !Text
+  | Cinc !Reg !Reg !Text
+  -- Branches
+  | B !Text
+  | BCond !Text !Text  -- condition, target
+  | Bl !Text
+  | Blr !Reg
+  | Br !Reg
+  | Ret !(Maybe Reg)
+  | Cbz !Reg !Text
+  | Cbnz !Reg !Text
+  | Tbz !Reg !Int !Text
+  | Tbnz !Reg !Int !Text
+  -- System
+  | Nop
+  | Svc !Integer
+  -- Other (unparsed but recorded)
+  | Other !Text ![Text]
+  deriving (Eq, Show, Generic)
+
+instance ToJSON Instr
+
+-- | A line of assembly (with source location).
+data Line = Line
+  { lineNum   :: !Int
+  , lineLabel :: !(Maybe Text)
+  , lineInstr :: !(Maybe Instr)
+  } deriving (Eq, Show, Generic)
+
+instance ToJSON Line
+
+-- | Taint lattice for register publicness.
+data Taint
+  = Public   -- ^ Known to be public (derived from stack/heap pointers)
+  | Secret   -- ^ Known or assumed to be secret
+  | Unknown  -- ^ Not yet determined
+  deriving (Eq, Ord, Show, Generic)
+
+instance ToJSON Taint
+
+-- | Join operation for taint lattice (least upper bound).
+-- Unknown < Public < Secret
+joinTaint :: Taint -> Taint -> Taint
+joinTaint Secret _       = Secret
+joinTaint _ Secret       = Secret
+joinTaint Public _       = Public
+joinTaint _ Public       = Public
+joinTaint Unknown Unknown = Unknown
+
+-- | Reason for a violation.
+data ViolationReason
+  = SecretBase !Reg      -- ^ Base register is secret
+  | SecretIndex !Reg     -- ^ Index register is secret
+  | UnknownBase !Reg     -- ^ Base register taint unknown
+  | UnknownIndex !Reg    -- ^ Index register taint unknown
+  | NonConstOffset       -- ^ Non-constant offset without masking
+  deriving (Eq, Show, Generic)
+
+instance ToJSON ViolationReason where
+  toJSON (SecretBase r) =
+    object ["type" .= ("secret_base" :: Text), "register" .= r]
+  toJSON (SecretIndex r) =
+    object ["type" .= ("secret_index" :: Text), "register" .= r]
+  toJSON (UnknownBase r) =
+    object ["type" .= ("unknown_base" :: Text), "register" .= r]
+  toJSON (UnknownIndex r) =
+    object ["type" .= ("unknown_index" :: Text), "register" .= r]
+  toJSON NonConstOffset =
+    object ["type" .= ("non_const_offset" :: Text)]
+
+-- | A memory access violation.
+data Violation = Violation
+  { vSymbol :: !Text
+  , vLine   :: !Int
+  , vInstr  :: !Instr
+  , vReason :: !ViolationReason
+  } deriving (Eq, Show, Generic)
+
+instance ToJSON Violation where
+  toJSON v = object
+    [ "symbol" .= vSymbol v
+    , "line"   .= vLine v
+    , "instr"  .= show (vInstr v)
+    , "reason" .= vReason v
+    ]

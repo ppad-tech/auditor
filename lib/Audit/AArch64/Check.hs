@@ -1,0 +1,132 @@
+{-# OPTIONS_HADDOCK prune #-}
+{-# LANGUAGE OverloadedStrings #-}
+
+-- |
+-- Module: Audit.AArch64.Check
+-- Copyright: (c) 2025 Jared Tobin
+-- License: MIT
+-- Maintainer: jared@ppad.tech
+--
+-- Memory access validation for constant-time properties.
+--
+-- Checks that all memory accesses use public base registers and
+-- constant (or properly masked) offsets.
+
+module Audit.AArch64.Check (
+    checkLine
+  , checkBlock
+  , checkCFG
+  , AuditResult(..)
+  ) where
+
+import Audit.AArch64.CFG
+import Audit.AArch64.Taint
+import Audit.AArch64.Types
+import Data.Text (Text)
+import qualified Data.Text as T
+
+-- | Result of auditing assembly.
+data AuditResult = AuditResult
+  { arViolations :: ![Violation]
+  , arLinesChecked :: !Int
+  , arMemoryAccesses :: !Int
+  } deriving (Eq, Show)
+
+instance Semigroup AuditResult where
+  a <> b = AuditResult
+    { arViolations = arViolations a ++ arViolations b
+    , arLinesChecked = arLinesChecked a + arLinesChecked b
+    , arMemoryAccesses = arMemoryAccesses a + arMemoryAccesses b
+    }
+
+instance Monoid AuditResult where
+  mempty = AuditResult [] 0 0
+
+-- | Check a single line for memory access violations.
+checkLine :: Text -> TaintState -> Line -> AuditResult
+checkLine sym st l = case lineInstr l of
+  Nothing -> AuditResult [] 1 0
+  Just instr -> case getMemoryAccess instr of
+    Nothing -> AuditResult [] 1 0
+    Just addr ->
+      let violations = checkAddrMode sym (lineNum l) instr addr st
+      in  AuditResult violations 1 1
+
+-- | Check a basic block, threading taint state.
+checkBlock :: Text -> TaintState -> [Line] -> (AuditResult, TaintState)
+checkBlock sym st0 lns = go mempty st0 lns
+  where
+    go acc st [] = (acc, st)
+    go acc st (l:ls) =
+      let result = checkLine sym st l
+          st' = analyzeLine l st
+      in  go (acc <> result) st' ls
+
+-- | Check entire CFG.
+-- Uses a simple forward pass (no fixpoint iteration for now).
+checkCFG :: Text -> CFG -> AuditResult
+checkCFG sym cfg = mconcat
+  [ fst (checkBlock blockSym initTaintState (bbLines bb))
+  | bb <- cfgBlocks cfg
+  , let blockSym = maybe sym id (bbLabel bb)
+  ]
+
+-- | Extract memory address from a load/store instruction.
+getMemoryAccess :: Instr -> Maybe AddrMode
+getMemoryAccess instr = case instr of
+  Ldr _ addr   -> Just addr
+  Ldrb _ addr  -> Just addr
+  Ldrh _ addr  -> Just addr
+  Ldrsb _ addr -> Just addr
+  Ldrsh _ addr -> Just addr
+  Ldrsw _ addr -> Just addr
+  Str _ addr   -> Just addr
+  Strb _ addr  -> Just addr
+  Strh _ addr  -> Just addr
+  Ldp _ _ addr -> Just addr
+  Stp _ _ addr -> Just addr
+  _            -> Nothing
+
+-- | Check an addressing mode for violations.
+checkAddrMode :: Text -> Int -> Instr -> AddrMode -> TaintState -> [Violation]
+checkAddrMode sym ln instr addr st = case addr of
+  BaseImm base _ ->
+    checkBase sym ln instr base st
+
+  BaseReg base idx ->
+    checkBase sym ln instr base st ++
+    checkIndex sym ln instr idx st
+
+  BaseRegShift base idx _ ->
+    checkBase sym ln instr base st ++
+    checkIndex sym ln instr idx st
+
+  BaseRegExtend base idx _ ->
+    checkBase sym ln instr base st ++
+    checkIndex sym ln instr idx st
+
+  PreIndex base _ ->
+    checkBase sym ln instr base st
+
+  PostIndex base _ ->
+    checkBase sym ln instr base st
+
+  Literal _ ->
+    -- PC-relative literal: public
+    []
+
+-- | Check that base register is public.
+checkBase :: Text -> Int -> Instr -> Reg -> TaintState -> [Violation]
+checkBase sym ln instr base st =
+  case getTaint base st of
+    Public  -> []
+    Secret  -> [Violation sym ln instr (SecretBase base)]
+    Unknown -> [Violation sym ln instr (UnknownBase base)]
+
+-- | Check that index register is public.
+checkIndex :: Text -> Int -> Instr -> Reg -> TaintState -> [Violation]
+checkIndex sym ln instr idx st =
+  case getTaint idx st of
+    Public  -> []
+    Secret  -> [Violation sym ln instr (SecretIndex idx)]
+    Unknown -> [Violation sym ln instr (UnknownIndex idx)]
