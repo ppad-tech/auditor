@@ -211,4 +211,60 @@ auditTests = testGroup "Audit" [
               UnknownBase X8 -> pure ()
               other -> assertFailure $ "wrong reason: " ++ show other
             _ -> assertFailure "expected one violation"
+
+  , testCase "call: no taint propagation to callee" $ do
+      -- Taint set before bl should NOT flow into the callee block
+      -- The callee starts fresh with public roots only
+      let src = T.unlines
+            [ "caller:"
+            , "  adrp x8, _const@PAGE"  -- x8 = public
+            , "  bl callee"
+            , "  ret"
+            , "callee:"
+            , "  ldr x0, [x8]"  -- x8 unknown here (fresh block)
+            , "  ret"
+            ]
+      case audit "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> do
+          -- Should have 1 violation: x8 unknown in callee
+          assertEqual "one violation" 1 (length (arViolations ar))
+          case arViolations ar of
+            [v] -> do
+              assertEqual "violation in callee" "callee" (vSymbol v)
+              case vReason v of
+                UnknownBase X8 -> pure ()
+                other -> assertFailure $ "wrong reason: " ++ show other
+            _ -> assertFailure "expected one violation"
+
+  , testCase "call: caller-saved invalidation" $ do
+      -- x0 is public before call, unknown after (caller-saved)
+      let src = T.unlines
+            [ "foo:"
+            , "  adrp x0, _const@PAGE"  -- x0 = public
+            , "  bl bar"
+            , "  ldr x1, [x0]"  -- x0 unknown after call (caller-saved)
+            , "  ret"
+            ]
+      case audit "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> do
+          assertEqual "one violation" 1 (length (arViolations ar))
+          case arViolations ar of
+            [v] -> case vReason v of
+              UnknownBase X0 -> pure ()
+              other -> assertFailure $ "wrong reason: " ++ show other
+            _ -> assertFailure "expected one violation"
+
+  , testCase "call: callee-saved preserved" $ do
+      -- x19 is callee-saved, stays public across call
+      let src = T.unlines
+            [ "foo:"
+            , "  bl bar"
+            , "  ldr x0, [x19]"  -- x19 public (callee-saved)
+            , "  ret"
+            ]
+      case audit "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
   ]

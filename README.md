@@ -16,7 +16,8 @@ timing side-channels. It flags loads and stores where:
 
 The tool assumes GHC's calling convention, where certain registers
 (X19-X22, SP) are treated as public (stack/heap pointers), and tracks
-how taint propagates through arithmetic and data movement instructions.
+how taint propagates through arithmetic and data movement instructions
+across basic blocks.
 
 ## Usage
 
@@ -42,7 +43,8 @@ Use `-q` for quiet mode (violations only) or `-j` for JSON output.
 This is an early-stage tool with known limitations:
 
 - **No inter-procedural analysis**: Function calls reset taint state
-  for caller-saved registers; callee behaviour is not analyzed
+  for caller-saved registers; callees are analyzed independently even
+  when defined in the same file
 - **Conservative**: Unknown taint is treated as potentially secret
 
 These limitations mean the tool may over-report violations. Manual
