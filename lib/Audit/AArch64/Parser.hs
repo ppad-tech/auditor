@@ -397,7 +397,18 @@ pSymbolSuffix :: Parser Text
 pSymbolSuffix = do
   void (char '@')
   suf <- takeWhile1P Nothing isAlphaNum
-  pure (T.cons '@' suf)
+  -- Optional addend like +2 or -3
+  addend <- optional pAddend
+  let base = T.cons '@' suf
+  pure (maybe base (base <>) addend)
+
+pAddend :: Parser Text
+pAddend = do
+  sign <- satisfy (\c -> c == '+' || c == '-')
+  digits <- takeWhile1P Nothing isDigit
+  pure (T.cons sign digits)
+  where
+    isDigit c = c >= '0' && c <= '9'
 
 pCondCode :: Parser Text
 pCondCode = lexeme $ takeWhile1P Nothing isAlphaNum
