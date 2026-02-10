@@ -267,6 +267,54 @@ auditTests = testGroup "Audit" [
       case audit "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
+
+  , testCase "good: stack spill/reload preserves public" $ do
+      -- Public value stored to stack, then reloaded, should stay public
+      let src = T.unlines
+            [ "foo:"
+            , "  stp x20, x21, [sp]"    -- Store public roots to stack
+            , "  ldr x8, [sp]"          -- Reload x20's value into x8
+            , "  ldr x9, [sp, #8]"      -- Reload x21's value into x9
+            , "  ldr x0, [x8]"          -- Use x8 as base (should be public)
+            , "  ldr x1, [x9]"          -- Use x9 as base (should be public)
+            , "  ret"
+            ]
+      case audit "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
+
+  , testCase "bad: stack spill/reload preserves unknown" $ do
+      -- Unknown value stored to stack, then reloaded, should stay unknown
+      let src = T.unlines
+            [ "foo:"
+            , "  ldr x8, [x20]"         -- x8 = unknown (loaded from heap)
+            , "  str x8, [sp, #16]"     -- Store unknown to stack slot
+            , "  ldr x9, [sp, #16]"     -- Reload the unknown value
+            , "  ldr x0, [x9]"          -- Use as base - violation!
+            , "  ret"
+            ]
+      case audit "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> do
+          assertEqual "one violation" 1 (length (arViolations ar))
+          case arViolations ar of
+            [v] -> case vReason v of
+              UnknownBase X9 -> pure ()
+              other -> assertFailure $ "wrong reason: " ++ show other
+            _ -> assertFailure "expected one violation"
+
+  , testCase "good: GOT/PLT pattern" $ do
+      -- GOTPAGEOFF pattern: adrp + ldr from GOT should produce public
+      let src = T.unlines
+            [ "foo:"
+            , "  adrp x8, _sym@GOTPAGE"
+            , "  ldr x8, [x8, _sym@GOTPAGEOFF]"  -- GOT entry -> address
+            , "  ldr x0, [x8]"                   -- Use GOT result as base
+            , "  ret"
+            ]
+      case audit "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
   ]
 
 -- Inter-procedural tests
