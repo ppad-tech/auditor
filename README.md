@@ -27,8 +27,8 @@ $ auditor -i input.s
 Sample output:
 
 ```
-LBB0_4:42: unknown base register x22
-Lloh5:62: unknown base register x8
+LBB0_4:42: unknown base register x8
+Lloh5:62: unknown base register x9
 
 Lines checked:    202
 Memory accesses:  37
@@ -41,12 +41,11 @@ Use `-q` for quiet mode (violations only) or `-j` for JSON output.
 
 This is an early-stage tool with known limitations:
 
-- **Intra-block analysis only**: Taint doesn't propagate across basic
-  block boundaries, leading to false positives at block entry points
 - **No inter-procedural analysis**: Function calls reset taint state
+  for caller-saved registers; callee behaviour is not analyzed
 - **Conservative**: Unknown taint is treated as potentially secret
 
-These limitations mean the tool will over-report violations. Manual
+These limitations mean the tool may over-report violations. Manual
 review of flagged accesses is required.
 
 ## Development

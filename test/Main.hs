@@ -177,4 +177,38 @@ auditTests = testGroup "Audit" [
       case audit "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
+
+  , testCase "good: cross-block public taint" $ do
+      -- x8 is made public in block A, used in block B
+      let src = T.unlines
+            [ "blockA:"
+            , "  adrp x8, _const@PAGE"
+            , "  cbz x0, blockB"
+            , "blockB:"
+            , "  ldr x1, [x8]"  -- x8 should be known public from block A
+            , "  ret"
+            ]
+      case audit "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
+
+  , testCase "bad: cross-block unknown taint" $ do
+      -- x8 is loaded (unknown) in block A, used as base in block B
+      let src = T.unlines
+            [ "blockA:"
+            , "  ldr x8, [x20]"  -- x8 becomes unknown
+            , "  cbz x0, blockB"
+            , "blockB:"
+            , "  ldr x1, [x8]"  -- x8 as base should trigger violation
+            , "  ret"
+            ]
+      case audit "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> do
+          assertEqual "one violation" 1 (length (arViolations ar))
+          case arViolations ar of
+            [v] -> case vReason v of
+              UnknownBase X8 -> pure ()
+              other -> assertFailure $ "wrong reason: " ++ show other
+            _ -> assertFailure "expected one violation"
   ]

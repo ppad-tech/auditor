@@ -14,6 +14,7 @@ module Audit.AArch64.CFG (
   , CFG(..)
   , buildCFG
   , blockLabels
+  , blockSuccessors
   ) where
 
 import Audit.AArch64.Types
@@ -108,12 +109,14 @@ isTerminator instr = case instr of
   _           -> False
 
 -- | Extract successor labels from a terminating instruction.
+-- Note: Bl/Blr are NOT included as successors; calls are interprocedural
+-- boundaries. Fallthrough after call is handled by hasFallthrough.
 successorLabels :: Maybe Instr -> [Text]
 successorLabels Nothing = []
 successorLabels (Just instr) = case instr of
   B lbl          -> [lbl]
-  BCond _ lbl    -> [lbl]  -- Conditional also falls through
-  Bl lbl         -> [lbl]  -- Call returns, so also falls through
+  BCond _ lbl    -> [lbl]  -- Plus fallthrough
+  Bl _           -> []     -- Call; fallthrough handled separately
   Blr _          -> []     -- Indirect call
   Br _           -> []     -- Indirect branch
   Ret _          -> []     -- Return
@@ -122,3 +125,35 @@ successorLabels (Just instr) = case instr of
   Tbz _ _ lbl    -> [lbl]  -- Plus fallthrough
   Tbnz _ _ lbl   -> [lbl]  -- Plus fallthrough
   _              -> []
+
+-- | Get successor block indices for a given block.
+-- Includes both jump targets (resolved via label map) and fallthrough edges.
+blockSuccessors :: CFG -> Int -> [Int]
+blockSuccessors cfg idx
+  | idx < 0 || idx >= length (cfgBlocks cfg) = []
+  | otherwise =
+      let blocks = cfgBlocks cfg
+          bb = blocks !! idx
+          lmap = cfgLabelMap cfg
+          -- Jump targets from labels
+          jumpTargets = [ i | lbl <- bbSuccs bb
+                            , Just i <- [Map.lookup lbl lmap] ]
+          -- Fallthrough if this block doesn't end with unconditional transfer
+          fallthrough = if hasFallthrough bb && idx + 1 < length blocks
+                        then [idx + 1]
+                        else []
+      in  jumpTargets ++ fallthrough
+
+-- | Check if a block falls through to the next block.
+hasFallthrough :: BasicBlock -> Bool
+hasFallthrough bb = case lastInstrOf bb of
+  Nothing    -> True   -- No terminator, falls through
+  Just instr -> case instr of
+    B _       -> False -- Unconditional branch
+    Br _      -> False -- Indirect branch
+    Ret _     -> False -- Return
+    _         -> True  -- Conditional branches, calls fall through
+  where
+    lastInstrOf b = case bbLines b of
+      [] -> Nothing
+      ls -> lineInstr (last ls)

@@ -21,9 +21,16 @@ module Audit.AArch64.Taint (
   , analyzeBlock
   , getTaint
   , publicRoots
+  , joinTaintState
+  , runDataflow
   ) where
 
+import Audit.AArch64.CFG
 import Audit.AArch64.Types
+import Data.IntMap.Strict (IntMap)
+import qualified Data.IntMap.Strict as IM
+import Data.IntSet (IntSet)
+import qualified Data.IntSet as IS
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 
@@ -46,10 +53,11 @@ type TaintState = Map Reg Taint
 publicRoots :: [Reg]
 publicRoots =
   [ SP, X29  -- Hardware stack/frame pointers
-  , X19      -- GHC Base
+  , X19      -- GHC BaseReg (capabilities/TSO pointer)
   , X20      -- GHC Sp (STG stack pointer)
   , X21      -- GHC Hp (heap pointer)
-  , X28      -- GHC SpLim
+  , X22      -- GHC HpLim (heap limit)
+  , X28      -- GHC SpLim (stack limit)
   , X18      -- TLS (Darwin platform register)
   , XZR, WZR -- Zero registers
   ]
@@ -129,15 +137,15 @@ transfer instr st = case instr of
   Adrp dst _ -> setTaint dst Public st
 
   -- Loads: destination becomes Unknown (memory content is unknown)
-  -- This is conservative; could refine if we track memory regions
-  Ldr dst _ -> setTaint dst Unknown st
-  Ldrb dst _ -> setTaint dst Unknown st
-  Ldrh dst _ -> setTaint dst Unknown st
-  Ldrsb dst _ -> setTaint dst Unknown st
-  Ldrsh dst _ -> setTaint dst Unknown st
-  Ldrsw dst _ -> setTaint dst Unknown st
-  Ldur dst _ -> setTaint dst Unknown st
-  Ldp dst1 dst2 _ -> setTaint dst1 Unknown (setTaint dst2 Unknown st)
+  -- Exception: public roots stay public (GHC spills/restores them)
+  Ldr dst _ -> setTaintLoad dst st
+  Ldrb dst _ -> setTaintLoad dst st
+  Ldrh dst _ -> setTaintLoad dst st
+  Ldrsb dst _ -> setTaintLoad dst st
+  Ldrsh dst _ -> setTaintLoad dst st
+  Ldrsw dst _ -> setTaintLoad dst st
+  Ldur dst _ -> setTaintLoad dst st
+  Ldp dst1 dst2 _ -> setTaintLoad dst1 (setTaintLoad dst2 st)
 
   -- Stores: no destination register change
   Str _ _ -> st
@@ -179,6 +187,16 @@ transfer instr st = case instr of
 setTaint :: Reg -> Taint -> TaintState -> TaintState
 setTaint = Map.insert
 
+-- | Set taint for a loaded value, preserving public roots.
+-- Public roots (SP, X19-X21, X28, etc.) stay public even when loaded
+-- since GHC spills/restores them from the hardware stack.
+setTaintLoad :: Reg -> TaintState -> TaintState
+setTaintLoad dst st
+  | isPublicRoot dst = setTaint dst Public st
+  | otherwise        = setTaint dst Unknown st
+  where
+    isPublicRoot r = r `elem` publicRoots
+
 -- | Get taint of an operand.
 operandTaint :: Operand -> TaintState -> Taint
 operandTaint op st = case op of
@@ -219,3 +237,51 @@ invalidateCallerSaved st = foldr (\r -> Map.insert r Unknown) st callerSaved
       , X8, X9, X10, X11, X12, X13, X14, X15
       , X16, X17
       ]
+
+-- | Join two taint states (element-wise join).
+-- For registers in both, take the join. For registers in only one, keep.
+joinTaintState :: TaintState -> TaintState -> TaintState
+joinTaintState = Map.unionWith joinTaint
+
+-- | Run forward dataflow analysis over a CFG.
+-- Returns the IN taint state for each block (indexed by block number).
+runDataflow :: CFG -> IntMap TaintState
+runDataflow cfg
+  | null (cfgBlocks cfg) = IM.empty
+  | otherwise = go initWorklist initIn initOut
+  where
+    blocks = cfgBlocks cfg
+    nBlocks = length blocks
+
+    -- Initial states: all blocks start with public roots (GHC invariant)
+    initIn = IM.fromList [(i, initTaintState) | i <- [0..nBlocks-1]]
+    initOut = IM.empty
+    initWorklist = IS.fromList [0..nBlocks-1]
+
+    go :: IntSet -> IntMap TaintState -> IntMap TaintState -> IntMap TaintState
+    go worklist inStates outStates
+      | IS.null worklist = inStates
+      | otherwise =
+          let (idx, worklist') = IS.deleteFindMin worklist
+              bb = blocks !! idx
+              inState = IM.findWithDefault initTaintState idx inStates
+              outState = analyzeBlock (bbLines bb) inState
+              oldOut = IM.lookup idx outStates
+              changed = oldOut /= Just outState
+              outStates' = IM.insert idx outState outStates
+              succs = blockSuccessors cfg idx
+              (worklist'', inStates') = if changed
+                then propagateToSuccs succs outState worklist' inStates
+                else (worklist', inStates)
+          in  go worklist'' inStates' outStates'
+
+    propagateToSuccs :: [Int] -> TaintState -> IntSet -> IntMap TaintState
+                     -> (IntSet, IntMap TaintState)
+    propagateToSuccs [] _ wl ins = (wl, ins)
+    propagateToSuccs (s:ss) out wl ins =
+      let oldIn = IM.findWithDefault Map.empty s ins
+          newIn = joinTaintState oldIn out
+          changed = oldIn /= newIn
+          ins' = IM.insert s newIn ins
+          wl' = if changed then IS.insert s wl else wl
+      in  propagateToSuccs ss out wl' ins'

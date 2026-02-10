@@ -22,6 +22,7 @@ module Audit.AArch64.Check (
 import Audit.AArch64.CFG
 import Audit.AArch64.Taint
 import Audit.AArch64.Types
+import qualified Data.IntMap.Strict as IM
 import Data.Text (Text)
 
 -- | Result of auditing assembly.
@@ -61,14 +62,18 @@ checkBlock sym st0 lns = go mempty st0 lns
           st' = analyzeLine l st
       in  go (acc <> result) st' ls
 
--- | Check entire CFG.
--- Uses a simple forward pass (no fixpoint iteration for now).
+-- | Check entire CFG with inter-block dataflow.
+-- Runs fixpoint dataflow to propagate taint across blocks.
 checkCFG :: Text -> CFG -> AuditResult
-checkCFG sym cfg = mconcat
-  [ fst (checkBlock blockSym initTaintState (bbLines bb))
-  | bb <- cfgBlocks cfg
-  , let blockSym = maybe sym id (bbLabel bb)
-  ]
+checkCFG sym cfg =
+  let inStates = runDataflow cfg
+      blocks = cfgBlocks cfg
+  in  mconcat
+        [ fst (checkBlock blockSym inState (bbLines bb))
+        | (idx, bb) <- zip [0..] blocks
+        , let blockSym = maybe sym id (bbLabel bb)
+              inState = IM.findWithDefault initTaintState idx inStates
+        ]
 
 -- | Extract memory address from a load/store instruction.
 getMemoryAccess :: Instr -> Maybe AddrMode
