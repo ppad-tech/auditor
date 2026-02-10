@@ -137,9 +137,12 @@ data Instr
   | Adds !Reg !Reg !Operand
   | Subs !Reg !Reg !Operand
   | Adc !Reg !Reg !Reg
+  | Adcs !Reg !Reg !Reg
   | Sbc !Reg !Reg !Reg
   | Neg !Reg !Operand
+  | Negs !Reg !Operand
   | Mul !Reg !Reg !Reg
+  | Mneg !Reg !Reg !Reg
   | Madd !Reg !Reg !Reg !Reg
   | Msub !Reg !Reg !Reg !Reg
   | Umulh !Reg !Reg !Reg
@@ -173,9 +176,11 @@ data Instr
   | Ldrsb !Reg !AddrMode
   | Ldrsh !Reg !AddrMode
   | Ldrsw !Reg !AddrMode
+  | Ldur !Reg !AddrMode
   | Str !Reg !AddrMode
   | Strb !Reg !AddrMode
   | Strh !Reg !AddrMode
+  | Stur !Reg !AddrMode
   | Ldp !Reg !Reg !AddrMode
   | Stp !Reg !Reg !AddrMode
   -- Compare and select

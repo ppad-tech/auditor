@@ -89,9 +89,12 @@ transfer instr st = case instr of
   Adds dst r1 op -> setTaint dst (join2 (getTaint r1 st) (operandTaint op st)) st
   Subs dst r1 op -> setTaint dst (join2 (getTaint r1 st) (operandTaint op st)) st
   Adc dst r1 r2 -> setTaint dst (join2 (getTaint r1 st) (getTaint r2 st)) st
+  Adcs dst r1 r2 -> setTaint dst (join2 (getTaint r1 st) (getTaint r2 st)) st
   Sbc dst r1 r2 -> setTaint dst (join2 (getTaint r1 st) (getTaint r2 st)) st
   Neg dst op -> setTaint dst (operandTaint op st) st
+  Negs dst op -> setTaint dst (operandTaint op st) st
   Mul dst r1 r2 -> setTaint dst (join2 (getTaint r1 st) (getTaint r2 st)) st
+  Mneg dst r1 r2 -> setTaint dst (join2 (getTaint r1 st) (getTaint r2 st)) st
   Madd dst r1 r2 r3 -> setTaint dst (join3 (getTaint r1 st) (getTaint r2 st)
                                            (getTaint r3 st)) st
   Msub dst r1 r2 r3 -> setTaint dst (join3 (getTaint r1 st) (getTaint r2 st)
@@ -133,12 +136,14 @@ transfer instr st = case instr of
   Ldrsb dst _ -> setTaint dst Unknown st
   Ldrsh dst _ -> setTaint dst Unknown st
   Ldrsw dst _ -> setTaint dst Unknown st
+  Ldur dst _ -> setTaint dst Unknown st
   Ldp dst1 dst2 _ -> setTaint dst1 Unknown (setTaint dst2 Unknown st)
 
   -- Stores: no destination register change
   Str _ _ -> st
   Strb _ _ -> st
   Strh _ _ -> st
+  Stur _ _ -> st
   Stp _ _ _ -> st
 
   -- Conditionals: conservative join

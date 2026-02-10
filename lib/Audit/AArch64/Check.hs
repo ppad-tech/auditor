@@ -79,9 +79,11 @@ getMemoryAccess instr = case instr of
   Ldrsb _ addr -> Just addr
   Ldrsh _ addr -> Just addr
   Ldrsw _ addr -> Just addr
+  Ldur _ addr  -> Just addr
   Str _ addr   -> Just addr
   Strb _ addr  -> Just addr
   Strh _ addr  -> Just addr
+  Stur _ addr  -> Just addr
   Ldp _ _ addr -> Just addr
   Stp _ _ addr -> Just addr
   _            -> Nothing
