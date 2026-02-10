@@ -104,6 +104,10 @@ checkAddrMode sym ln instr addr st = case addr of
     checkBase sym ln instr base st ++
     checkIndex sym ln instr idx st
 
+  BaseSymbol base _ ->
+    -- Symbol offset is constant (compile-time), only check base
+    checkBase sym ln instr base st
+
   PreIndex base _ ->
     checkBase sym ln instr base st
 

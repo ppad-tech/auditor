@@ -116,6 +116,7 @@ data AddrMode
   | BaseReg !Reg !Reg               -- ^ [xN, xM]
   | BaseRegShift !Reg !Reg !Shift   -- ^ [xN, xM, lsl #k]
   | BaseRegExtend !Reg !Reg !Extend -- ^ [xN, xM, sxtw]
+  | BaseSymbol !Reg !Text           -- ^ [xN, symbol@PAGEOFF]
   | PreIndex !Reg !Integer          -- ^ [xN, #imm]!
   | PostIndex !Reg !Integer         -- ^ [xN], #imm
   | Literal !Text                   -- ^ =label or PC-relative

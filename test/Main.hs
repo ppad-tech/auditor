@@ -70,7 +70,19 @@ parserTests = testGroup "Parser" [
           -- Should have 4 lines, first two are directives (no instr)
           let instrs = filter ((/= Nothing) . lineInstr) lns
           assertEqual "instruction count" 1 (length instrs)
+
+  , testCase "parse ldr base+symbol" $ do
+      let src = "ldr x8, [x8, _foo@GOTPAGEOFF]\n"
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> case lineInstr (safeHead lns) of
+          Just (Ldr X8 (BaseSymbol X8 "_foo@GOTPAGEOFF")) -> pure ()
+          other -> assertFailure $ "unexpected: " ++ show other
   ]
+
+safeHead :: [a] -> a
+safeHead (x:_) = x
+safeHead []    = error "safeHead: empty list"
 
 -- Taint tests
 

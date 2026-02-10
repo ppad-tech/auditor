@@ -187,13 +187,14 @@ operandTaint op st = case op of
 -- | Get taint of address base register.
 addrBaseTaint :: AddrMode -> TaintState -> Taint
 addrBaseTaint addr st = case addr of
-  BaseImm r _        -> getTaint r st
-  BaseReg r _        -> getTaint r st
-  BaseRegShift r _ _ -> getTaint r st
+  BaseImm r _         -> getTaint r st
+  BaseReg r _         -> getTaint r st
+  BaseRegShift r _ _  -> getTaint r st
   BaseRegExtend r _ _ -> getTaint r st
-  PreIndex r _       -> getTaint r st
-  PostIndex r _      -> getTaint r st
-  Literal _          -> Public
+  BaseSymbol r _      -> getTaint r st
+  PreIndex r _        -> getTaint r st
+  PostIndex r _       -> getTaint r st
+  Literal _           -> Public
 
 -- | Join two taints.
 join2 :: Taint -> Taint -> Taint

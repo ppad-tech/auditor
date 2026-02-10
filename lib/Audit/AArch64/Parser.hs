@@ -421,18 +421,26 @@ pBracketAddr = lexeme $ do
   case (innerMode, preIdx, postIdx) of
     (Nothing, False, Nothing) -> pure (BaseImm base 0)
     (Nothing, False, Just imm) -> pure (PostIndex base imm)
-    (Just (Left imm), True, Nothing) -> pure (PreIndex base imm)
-    (Just (Left imm), False, Nothing) -> pure (BaseImm base imm)
+    (Just (Left (Left imm)), True, Nothing) -> pure (PreIndex base imm)
+    (Just (Left (Left imm)), False, Nothing) -> pure (BaseImm base imm)
+    (Just (Left (Right sym)), False, Nothing) -> pure (BaseSymbol base sym)
     (Just (Right (r, Nothing)), False, Nothing) -> pure (BaseReg base r)
     (Just (Right (r, Just (Left sh))), False, Nothing) -> pure (BaseRegShift base r sh)
     (Just (Right (r, Just (Right ext))), False, Nothing) -> pure (BaseRegExtend base r ext)
     _ -> fail "invalid addressing mode"
 
+-- | Inner part of [base, ...] after the comma.
+-- Left (Left imm) = immediate offset
+-- Left (Right sym) = symbol offset (e.g., @PAGEOFF)
+-- Right (reg, mod) = register with optional shift/extend
+type AddrInner = Either (Either Integer Text) (Reg, Maybe (Either Shift Extend))
+
 -- Parse the inner part of [base, ...] after the comma
-pAddrModeInner :: Parser (Either Integer (Reg, Maybe (Either Shift Extend)))
+pAddrModeInner :: Parser AddrInner
 pAddrModeInner = choice
-  [ Left <$> pImm
+  [ Left . Left <$> pImm
   , Right <$> pRegWithModifier
+  , Left . Right <$> pSymbolRef
   ]
 
 pRegWithModifier :: Parser (Reg, Maybe (Either Shift Extend))
