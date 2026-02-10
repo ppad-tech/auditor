@@ -20,9 +20,18 @@ module Audit.AArch64.Taint (
   , analyzeLine
   , analyzeBlock
   , getTaint
+  , setTaint
   , publicRoots
   , joinTaintState
   , runDataflow
+    -- * Function summaries
+  , FuncSummary(..)
+  , initSummary
+  , joinSummary
+  , applySummary
+  , runFunctionDataflow
+  , runFunctionBlocks
+  , runInterProc
   ) where
 
 import Audit.AArch64.CFG
@@ -33,6 +42,8 @@ import Data.IntSet (IntSet)
 import qualified Data.IntSet as IS
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
+import Data.Text (Text)
 
 -- | Taint state: maps registers to their publicness.
 type TaintState = Map Reg Taint
@@ -285,3 +296,153 @@ runDataflow cfg
           ins' = IM.insert s newIn ins
           wl' = if changed then IS.insert s wl else wl
       in  propagateToSuccs ss out wl' ins'
+
+-- ---------------------------------------------------------------------
+-- Function summaries for inter-procedural analysis
+
+-- | Function summary: taint state of caller-saved registers at return.
+-- This captures what a function leaves in registers when it returns.
+newtype FuncSummary = FuncSummary { summaryState :: TaintState }
+  deriving (Eq, Show)
+
+-- | Initial conservative summary: all caller-saved are Unknown.
+initSummary :: FuncSummary
+initSummary = FuncSummary $ Map.fromList
+  [ (r, Unknown) | r <- callerSavedRegs ]
+
+-- | Caller-saved registers per AArch64 ABI.
+callerSavedRegs :: [Reg]
+callerSavedRegs =
+  [ X0, X1, X2, X3, X4, X5, X6, X7
+  , X8, X9, X10, X11, X12, X13, X14, X15
+  , X16, X17
+  ]
+
+-- | Join two summaries (element-wise join of taint states).
+joinSummary :: FuncSummary -> FuncSummary -> FuncSummary
+joinSummary (FuncSummary a) (FuncSummary b) =
+  FuncSummary (joinTaintState a b)
+
+-- | Apply a function summary at a call site.
+-- Replaces caller-saved register taints with the summary's values.
+applySummary :: FuncSummary -> TaintState -> TaintState
+applySummary (FuncSummary summ) st =
+  foldr applyReg st callerSavedRegs
+  where
+    applyReg r s = Map.insert r (Map.findWithDefault Unknown r summ) s
+
+-- | Run dataflow analysis for a single function (subset of blocks).
+-- Returns the OUT state at return points (joined).
+runFunctionDataflow :: CFG -> [Int] -> Map Text FuncSummary -> TaintState
+runFunctionDataflow cfg blockIndices summaries =
+  let blocks = cfgBlocks cfg
+      -- Run dataflow on just these blocks
+      inStates = runFunctionBlocks cfg blockIndices summaries
+      -- Collect OUT states at return instructions
+      returnOuts = [ analyzeBlock (bbLines (blocks !! i)) inState
+                   | i <- blockIndices
+                   , let bb = blocks !! i
+                         inState = IM.findWithDefault initTaintState i inStates
+                   , endsWithRet bb
+                   ]
+  in  case returnOuts of
+        []     -> initTaintState  -- No return found, use init
+        (o:os) -> foldl joinTaintState o os
+
+-- | Check if block ends with a return instruction.
+endsWithRet :: BasicBlock -> Bool
+endsWithRet bb = case bbLines bb of
+  [] -> False
+  ls -> case lineInstr (last ls) of
+    Just (Ret _) -> True
+    _            -> False
+
+-- | Run dataflow on a subset of blocks (one function).
+runFunctionBlocks :: CFG -> [Int] -> Map Text FuncSummary
+                  -> IntMap TaintState
+runFunctionBlocks _ [] _ = IM.empty
+runFunctionBlocks cfg (entryIdx:rest) summaries = go initWorklist initIn IM.empty
+  where
+    blocks = cfgBlocks cfg
+    blockSet = IS.fromList (entryIdx:rest)
+
+    initIn = IM.singleton entryIdx initTaintState
+    initWorklist = IS.singleton entryIdx
+
+    go wl inStates outStates
+      | IS.null wl = inStates
+      | otherwise =
+          let (idx, wl') = IS.deleteFindMin wl
+              bb = blocks !! idx
+              inState = IM.findWithDefault initTaintState idx inStates
+              outState = analyzeBlockWithSummaries bb inState summaries
+              oldOut = IM.lookup idx outStates
+              changed = oldOut /= Just outState
+              outStates' = IM.insert idx outState outStates
+              -- Only propagate to successors within this function
+              succs = filter (`IS.member` blockSet) (blockSuccessors cfg idx)
+              (wl'', inStates') = if changed
+                then propagate succs outState wl' inStates
+                else (wl', inStates)
+          in  go wl'' inStates' outStates'
+
+    propagate [] _ wl ins = (wl, ins)
+    propagate (s:ss) out wl ins =
+      let oldIn = IM.findWithDefault initTaintState s ins
+          newIn = joinTaintState oldIn out
+          ins' = IM.insert s newIn ins
+          wl' = if oldIn /= newIn then IS.insert s wl else wl
+      in  propagate ss out wl' ins'
+
+-- | Analyze a block, applying call summaries at bl instructions.
+analyzeBlockWithSummaries :: BasicBlock -> TaintState -> Map Text FuncSummary
+                          -> TaintState
+analyzeBlockWithSummaries bb st0 summaries = foldl go st0 (bbLines bb)
+  where
+    go st l = case lineInstr l of
+      Nothing -> st
+      Just instr -> transferWithSummary instr st summaries
+
+-- | Transfer with summary application for calls.
+transferWithSummary :: Instr -> TaintState -> Map Text FuncSummary -> TaintState
+transferWithSummary instr st summaries = case instr of
+  Bl target ->
+    case Map.lookup target summaries of
+      Just summ -> applySummary summ st
+      Nothing   -> invalidateCallerSaved st
+  Blr _ -> invalidateCallerSaved st
+  _ -> transfer instr st
+
+-- | Run inter-procedural fixpoint analysis.
+-- Returns summaries for all functions.
+runInterProc :: CFG -> Map Text FuncSummary
+runInterProc cfg = go initSummaries (Set.fromList funcs)
+  where
+    funcs = functionLabels cfg
+    initSummaries = Map.fromList [(f, initSummary) | f <- funcs]
+
+    go summaries worklist
+      | Set.null worklist = summaries
+      | otherwise =
+          let (func, worklist') = Set.deleteFindMin worklist
+              blockIdxs = functionBlocks cfg func
+              outState = runFunctionDataflow cfg blockIdxs summaries
+              newSumm = FuncSummary outState
+              oldSumm = Map.findWithDefault initSummary func summaries
+              changed = newSumm /= oldSumm
+              summaries' = Map.insert func newSumm summaries
+              -- If changed, re-analyze callers
+              callers = findCallers cfg func
+              worklist'' = if changed
+                           then foldr Set.insert worklist' callers
+                           else worklist'
+          in  go summaries' worklist''
+
+-- | Find functions that call the given target.
+findCallers :: CFG -> Text -> [Text]
+findCallers cfg target =
+  [ caller | caller <- functionLabels cfg
+           , target `elem` callees caller ]
+  where
+    callGraph = buildCallGraph cfg
+    callees f = Map.findWithDefault [] f callGraph

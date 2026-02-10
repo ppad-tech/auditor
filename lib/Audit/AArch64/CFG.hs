@@ -15,6 +15,12 @@ module Audit.AArch64.CFG (
   , buildCFG
   , blockLabels
   , blockSuccessors
+    -- * Function partitioning
+  , isFunctionLabel
+  , functionBlocks
+  , functionLabels
+  , callTargets
+  , buildCallGraph
   ) where
 
 import Audit.AArch64.Types
@@ -23,6 +29,7 @@ import qualified Data.Map.Strict as Map
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
+import qualified Data.Text as T
 
 -- | A basic block: a sequence of instructions with a single entry point.
 data BasicBlock = BasicBlock
@@ -157,3 +164,60 @@ hasFallthrough bb = case lastInstrOf bb of
     lastInstrOf b = case bbLines b of
       [] -> Nothing
       ls -> lineInstr (last ls)
+
+-- | Check if a label is a function entry (not a local LLVM label).
+-- Function labels start with _ or don't have LBB/Lloh prefixes.
+isFunctionLabel :: Text -> Bool
+isFunctionLabel lbl
+  | T.isPrefixOf "LBB" lbl  = False  -- LLVM basic block
+  | T.isPrefixOf "Lloh" lbl = False  -- LLVM linker hint
+  | T.isPrefixOf "LCPI" lbl = False  -- LLVM constant pool
+  | T.isPrefixOf "ltmp" lbl = False  -- LLVM temporary
+  | T.isPrefixOf "l_" lbl   = False  -- Local label
+  | otherwise               = True   -- Likely a function
+
+-- | Get all function entry labels in the CFG.
+functionLabels :: CFG -> [Text]
+functionLabels cfg =
+  [ lbl | bb <- cfgBlocks cfg
+        , Just lbl <- [bbLabel bb]
+        , isFunctionLabel lbl ]
+
+-- | Get block indices belonging to a function.
+-- A function spans from its entry label to the next function label.
+functionBlocks :: CFG -> Text -> [Int]
+functionBlocks cfg funcLabel =
+  case Map.lookup funcLabel (cfgLabelMap cfg) of
+    Nothing -> []
+    Just startIdx ->
+      let blocks = cfgBlocks cfg
+          n = length blocks
+          isNextFunc i = case bbLabel (blocks !! i) of
+            Nothing  -> False
+            Just lbl -> lbl /= funcLabel && isFunctionLabel lbl
+          endIdx = findEnd (startIdx + 1)
+          findEnd i
+            | i >= n         = n
+            | isNextFunc i   = i
+            | otherwise      = findEnd (i + 1)
+      in  [startIdx .. endIdx - 1]
+
+-- | Extract call targets from a block's instructions.
+callTargets :: BasicBlock -> [Text]
+callTargets bb =
+  [ target | l <- bbLines bb
+           , Just instr <- [lineInstr l]
+           , target <- getCallTarget instr ]
+  where
+    getCallTarget (Bl target) = [target]
+    getCallTarget _           = []
+
+-- | Build call graph: maps each function to its callees.
+buildCallGraph :: CFG -> Map Text [Text]
+buildCallGraph cfg = Map.fromList
+  [ (func, callees)
+  | func <- functionLabels cfg
+  , let blocks = cfgBlocks cfg
+        indices = functionBlocks cfg func
+        callees = concatMap (callTargets . (blocks !!)) indices
+  ]

@@ -16,6 +16,7 @@ module Audit.AArch64.Check (
     checkLine
   , checkBlock
   , checkCFG
+  , checkCFGInterProc
   , AuditResult(..)
   ) where
 
@@ -23,6 +24,7 @@ import Audit.AArch64.CFG
 import Audit.AArch64.Taint
 import Audit.AArch64.Types
 import qualified Data.IntMap.Strict as IM
+import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 
 -- | Result of auditing assembly.
@@ -140,3 +142,46 @@ checkIndex sym ln instr idx st =
     Public  -> []
     Secret  -> [Violation sym ln instr (SecretIndex idx)]
     Unknown -> [Violation sym ln instr (UnknownIndex idx)]
+
+-- | Check entire CFG with inter-procedural analysis.
+-- Computes function summaries via fixpoint, then checks each function.
+checkCFGInterProc :: Text -> CFG -> AuditResult
+checkCFGInterProc sym cfg =
+  let summaries = runInterProc cfg
+      blocks = cfgBlocks cfg
+      funcs = functionLabels cfg
+  in  mconcat
+        [ checkFunction cfg sym func summaries
+        | func <- funcs
+        ]
+  where
+    checkFunction c s func summs =
+      let blockIdxs = functionBlocks c func
+          inStates = runFunctionDataflow c blockIdxs summs
+          bs = cfgBlocks c
+      in  mconcat
+            [ fst (checkBlockWithSummary s summs inState (bbLines bb))
+            | idx <- blockIdxs
+            , let bb = bs !! idx
+                  inState = Map.findWithDefault initTaintState idx
+                              (IM.foldlWithKey' toMap Map.empty
+                                (runFunctionBlocks c blockIdxs summs))
+            ]
+    toMap m k v = Map.insert k v m
+
+-- | Check a block using summaries for calls.
+checkBlockWithSummary :: Text -> Map.Map Text FuncSummary -> TaintState
+                      -> [Line] -> (AuditResult, TaintState)
+checkBlockWithSummary sym summaries st0 lns = go mempty st0 lns
+  where
+    go acc st [] = (acc, st)
+    go acc st (l:ls) =
+      let result = checkLine sym st l
+          st' = case lineInstr l of
+            Nothing -> st
+            Just instr -> case instr of
+              Bl target -> case Map.lookup target summaries of
+                Just summ -> applySummary summ st
+                Nothing   -> analyzeLine l st
+              _ -> analyzeLine l st
+      in  go (acc <> result) st' ls

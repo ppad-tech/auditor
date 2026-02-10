@@ -30,7 +30,9 @@
 module Audit.AArch64 (
     -- * Main API
     audit
+  , auditInterProc
   , auditFile
+  , auditFileInterProc
 
     -- * Results
   , AuditResult(..)
@@ -59,13 +61,29 @@ audit name src = do
   let cfg = buildCFG lns
   pure (checkCFG name cfg)
 
+-- | Audit with inter-procedural analysis.
+auditInterProc :: Text -> Text -> Either ParseError AuditResult
+auditInterProc name src = do
+  lns <- parseAsm src
+  let cfg = buildCFG lns
+  pure (checkCFGInterProc name cfg)
+
 -- | Audit an assembly file.
 auditFile :: FilePath -> IO (Either Text AuditResult)
-auditFile path = do
+auditFile = auditFileWith audit
+
+-- | Audit an assembly file with inter-procedural analysis.
+auditFileInterProc :: FilePath -> IO (Either Text AuditResult)
+auditFileInterProc = auditFileWith auditInterProc
+
+-- | Helper for file auditing.
+auditFileWith :: (Text -> Text -> Either ParseError AuditResult)
+              -> FilePath -> IO (Either Text AuditResult)
+auditFileWith auditor path = do
   bs <- BS.readFile path
   case decodeUtf8' bs of
     Left err -> pure (Left (T.pack (show err)))
     Right src ->
-      case audit (T.pack path) src of
+      case auditor (T.pack path) src of
         Left err -> pure (Left (T.pack (show err)))
         Right result -> pure (Right result)

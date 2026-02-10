@@ -6,7 +6,6 @@ import Audit.AArch64
 import Audit.AArch64.Parser
 import Audit.AArch64.Taint
 import Audit.AArch64.Types
-import Data.Text (Text)
 import qualified Data.Text as T
 import Test.Tasty
 import Test.Tasty.HUnit
@@ -16,6 +15,7 @@ main = defaultMain $ testGroup "ppad-auditor" [
     parserTests
   , taintTests
   , auditTests
+  , interprocTests
   ]
 
 -- Parser tests
@@ -267,4 +267,62 @@ auditTests = testGroup "Audit" [
       case audit "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
+  ]
+
+-- Inter-procedural tests
+
+interprocTests :: TestTree
+interprocTests = testGroup "InterProc" [
+    testCase "interproc: callee sets x0 public" $ do
+      -- callee sets x0 to a public value; caller uses x0 after call
+      -- With interproc, the summary should show x0 is public
+      let src = T.unlines
+            [ "_callee:"
+            , "  adrp x0, _const@PAGE"  -- x0 = public
+            , "  ret"
+            , "_caller:"
+            , "  bl _callee"
+            , "  ldr x1, [x0]"  -- x0 should be public via summary
+            , "  ret"
+            ]
+      -- Default mode: x0 unknown after call (caller-saved invalidated)
+      case audit "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> assertEqual "default: 1 violation" 1 (length (arViolations ar))
+      -- Interproc mode: x0 public via summary
+      case auditInterProc "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> assertEqual "interproc: 0 violations" 0 (length (arViolations ar))
+
+  , testCase "interproc: callee leaves x0 unknown" $ do
+      -- callee loads into x0; caller uses x0 after call
+      let src = T.unlines
+            [ "_callee:"
+            , "  ldr x0, [x20]"  -- x0 = unknown (loaded)
+            , "  ret"
+            , "_caller:"
+            , "  bl _callee"
+            , "  ldr x1, [x0]"  -- x0 unknown in both modes
+            , "  ret"
+            ]
+      -- Both modes should report violation
+      case audit "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> assertEqual "default: 1 violation" 1 (length (arViolations ar))
+      case auditInterProc "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> assertEqual "interproc: 1 violation" 1 (length (arViolations ar))
+
+  , testCase "interproc: default mode unchanged" $ do
+      -- Verify default mode behavior is unchanged
+      let src = T.unlines
+            [ "foo:"
+            , "  adrp x8, _const@PAGE"
+            , "  bl bar"
+            , "  ldr x0, [x8]"  -- x8 unknown after call (caller-saved)
+            , "  ret"
+            ]
+      case audit "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> assertEqual "1 violation" 1 (length (arViolations ar))
   ]

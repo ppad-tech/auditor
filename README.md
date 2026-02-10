@@ -36,7 +36,8 @@ Memory accesses:  37
 Violations:       2
 ```
 
-Use `-q` for quiet mode (violations only) or `-j` for JSON output.
+Use `-q` for quiet mode (violations only), `-j` for JSON output, or
+`-p` for inter-procedural analysis (computes function summaries).
 
 ## Limitations
 
