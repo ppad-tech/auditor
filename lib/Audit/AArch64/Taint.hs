@@ -339,7 +339,7 @@ runFunctionDataflow cfg blockIndices summaries =
       -- Run dataflow on just these blocks
       inStates = runFunctionBlocks cfg blockIndices summaries
       -- Collect OUT states at return instructions
-      returnOuts = [ analyzeBlock (bbLines (blocks !! i)) inState
+      returnOuts = [ analyzeBlockWithSummaries bb inState summaries
                    | i <- blockIndices
                    , let bb = blocks !! i
                          inState = IM.findWithDefault initTaintState i inStates

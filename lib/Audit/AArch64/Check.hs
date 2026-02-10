@@ -148,7 +148,6 @@ checkIndex sym ln instr idx st =
 checkCFGInterProc :: Text -> CFG -> AuditResult
 checkCFGInterProc sym cfg =
   let summaries = runInterProc cfg
-      blocks = cfgBlocks cfg
       funcs = functionLabels cfg
   in  mconcat
         [ checkFunction cfg sym func summaries
@@ -157,15 +156,14 @@ checkCFGInterProc sym cfg =
   where
     checkFunction c s func summs =
       let blockIdxs = functionBlocks c func
-          inStates = runFunctionDataflow c blockIdxs summs
           bs = cfgBlocks c
+          inStatesIM = runFunctionBlocks c blockIdxs summs
+          inStatesMap = IM.foldlWithKey' toMap Map.empty inStatesIM
       in  mconcat
             [ fst (checkBlockWithSummary s summs inState (bbLines bb))
             | idx <- blockIdxs
             , let bb = bs !! idx
-                  inState = Map.findWithDefault initTaintState idx
-                              (IM.foldlWithKey' toMap Map.empty
-                                (runFunctionBlocks c blockIdxs summs))
+                  inState = Map.findWithDefault initTaintState idx inStatesMap
             ]
     toMap m k v = Map.insert k v m
 
