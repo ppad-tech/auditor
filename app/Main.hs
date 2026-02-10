@@ -3,7 +3,7 @@
 module Main where
 
 import Audit.AArch64 (AuditResult(..), Violation(..), ViolationReason(..),
-                      auditFile, auditFileInterProc, regName)
+                      auditFile, auditFileInterProc, parseFile, regName)
 import Data.Aeson (encode)
 import qualified Data.ByteString.Lazy.Char8 as BL
 import Data.Text (Text)
@@ -17,6 +17,7 @@ data Options = Options
   , optJson      :: !Bool
   , optQuiet     :: !Bool
   , optInterProc :: !Bool
+  , optParseOnly :: !Bool
   } deriving (Eq, Show)
 
 optParser :: Parser Options
@@ -42,6 +43,10 @@ optParser = Options
      <> short 'p'
      <> help "Enable inter-procedural analysis"
       )
+  <*> switch
+      ( long "parse"
+     <> help "Parse only, no analysis"
+      )
 
 optInfo :: ParserInfo Options
 optInfo = info (optParser <**> helper)
@@ -53,16 +58,27 @@ optInfo = info (optParser <**> helper)
 main :: IO ()
 main = do
   opts <- execParser optInfo
-  let auditor = if optInterProc opts then auditFileInterProc else auditFile
-  result <- auditor (optInput opts)
-  case result of
-    Left err -> do
-      TIO.putStrLn $ "Error: " <> err
-      exitFailure
-    Right ar ->
-      if optJson opts
-        then outputJson ar
-        else outputText opts ar
+  if optParseOnly opts
+    then do
+      result <- parseFile (optInput opts)
+      case result of
+        Left err -> do
+          TIO.putStrLn $ "Error: " <> err
+          exitFailure
+        Right n -> do
+          TIO.putStrLn $ "Parsed " <> T.pack (show n) <> " lines"
+          exitSuccess
+    else do
+      let auditor = if optInterProc opts then auditFileInterProc else auditFile
+      result <- auditor (optInput opts)
+      case result of
+        Left err -> do
+          TIO.putStrLn $ "Error: " <> err
+          exitFailure
+        Right ar ->
+          if optJson opts
+            then outputJson ar
+            else outputText opts ar
 
 outputJson :: AuditResult -> IO ()
 outputJson ar = BL.putStrLn (encode (arViolations ar))

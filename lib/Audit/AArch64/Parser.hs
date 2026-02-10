@@ -433,7 +433,7 @@ pBracketAddr = lexeme $ do
   void (char ']')
   -- Check for pre-index ! or post-index offset
   preIdx <- option False (True <$ char '!')
-  postIdx <- optional pPostIndex
+  postIdx <- optional (try pPostIndex)
   case (innerMode, preIdx, postIdx) of
     (Nothing, False, Nothing) -> pure (BaseImm base 0)
     (Nothing, False, Just imm) -> pure (PostIndex base imm)
@@ -472,12 +472,16 @@ pShiftOrExtend = choice
   ]
 
 pExtend :: Parser Extend
-pExtend = lexeme $ choice
-  [ UXTW <$ string' "uxtw"
-  , SXTW <$ string' "sxtw"
-  , UXTX <$ string' "uxtx"
-  , SXTX <$ string' "sxtx"
-  ]
+pExtend = lexeme $ do
+  ext <- choice
+    [ UXTW <$ string' "uxtw"
+    , SXTW <$ string' "sxtw"
+    , UXTX <$ string' "uxtx"
+    , SXTX <$ string' "sxtx"
+    ]
+  -- Optionally consume shift amount (e.g., #3) - ignored for taint analysis
+  void $ optional (sc *> pImm)
+  pure ext
 
 pPostIndex :: Parser Integer
 pPostIndex = do

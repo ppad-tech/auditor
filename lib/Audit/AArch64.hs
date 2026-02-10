@@ -33,6 +33,7 @@ module Audit.AArch64 (
   , auditInterProc
   , auditFile
   , auditFileInterProc
+  , parseFile
 
     -- * Results
   , AuditResult(..)
@@ -87,3 +88,14 @@ auditFileWith auditor path = do
       case auditor (T.pack path) src of
         Left err -> pure (Left (T.pack (show err)))
         Right result -> pure (Right result)
+
+-- | Parse an assembly file without analysis. Returns line count on success.
+parseFile :: FilePath -> IO (Either Text Int)
+parseFile path = do
+  bs <- BS.readFile path
+  case decodeUtf8' bs of
+    Left err -> pure (Left (T.pack (show err)))
+    Right src ->
+      case parseAsm src of
+        Left err -> pure (Left (T.pack (show err)))
+        Right lns -> pure (Right (length lns))
