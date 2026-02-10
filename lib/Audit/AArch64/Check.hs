@@ -128,20 +128,26 @@ checkAddrMode sym ln instr addr st = case addr of
     []
 
 -- | Check that base register is public.
+-- If taint is Unknown, check provenance to see if we can upgrade to Public.
 checkBase :: Text -> Int -> Instr -> Reg -> TaintState -> [Violation]
 checkBase sym ln instr base st =
   case getTaint base st of
     Public  -> []
     Secret  -> [Violation sym ln instr (SecretBase base)]
-    Unknown -> [Violation sym ln instr (UnknownBase base)]
+    Unknown -> case getProvenance base st of
+      ProvPublic  -> []  -- Provenance proves public derivation
+      ProvUnknown -> [Violation sym ln instr (UnknownBase base)]
 
 -- | Check that index register is public.
+-- If taint is Unknown, check provenance to see if we can upgrade to Public.
 checkIndex :: Text -> Int -> Instr -> Reg -> TaintState -> [Violation]
 checkIndex sym ln instr idx st =
   case getTaint idx st of
     Public  -> []
     Secret  -> [Violation sym ln instr (SecretIndex idx)]
-    Unknown -> [Violation sym ln instr (UnknownIndex idx)]
+    Unknown -> case getProvenance idx st of
+      ProvPublic  -> []  -- Provenance proves public derivation
+      ProvUnknown -> [Violation sym ln instr (UnknownIndex idx)]
 
 -- | Check entire CFG with inter-procedural analysis.
 -- Computes function summaries via fixpoint, then checks each function.

@@ -29,6 +29,10 @@ module Audit.AArch64.Types (
   , Taint(..)
   , joinTaint
 
+    -- * Provenance
+  , Provenance(..)
+  , joinProvenance
+
     -- * Analysis results
   , Violation(..)
   , ViolationReason(..)
@@ -238,6 +242,20 @@ joinTaint Public Public   = Public
 joinTaint Secret _        = Secret
 joinTaint _ Secret        = Secret
 joinTaint _ _             = Unknown  -- Public+Unknown or Unknown+Unknown
+
+-- | Provenance: tracks whether a value derives from known-public sources.
+-- Used to upgrade Unknown taint to Public when provenance can prove safety.
+data Provenance
+  = ProvPublic   -- ^ Derived from public root or constant
+  | ProvUnknown  -- ^ Unknown origin (e.g., loaded from memory)
+  deriving (Eq, Ord, Show, Generic)
+
+instance ToJSON Provenance
+
+-- | Join provenance: only ProvPublic if both are ProvPublic.
+joinProvenance :: Provenance -> Provenance -> Provenance
+joinProvenance ProvPublic ProvPublic = ProvPublic
+joinProvenance _ _                   = ProvUnknown
 
 -- | Reason for a violation.
 data ViolationReason

@@ -16,6 +16,7 @@ main = defaultMain $ testGroup "ppad-auditor" [
   , taintTests
   , auditTests
   , interprocTests
+  , provenanceTests
   ]
 
 -- Parser tests
@@ -373,4 +374,65 @@ interprocTests = testGroup "InterProc" [
       case audit "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> assertEqual "1 violation" 1 (length (arViolations ar))
+  ]
+
+-- Provenance tests
+
+provenanceTests :: TestTree
+provenanceTests = testGroup "Provenance" [
+    testCase "good: mov from public root preserves provenance" $ do
+      -- mov from public root should preserve public provenance
+      let src = T.unlines
+            [ "foo:"
+            , "  mov x8, x20"      -- x8 = copy of public root
+            , "  ldr x0, [x8]"     -- x8 should be public via provenance
+            , "  ret"
+            ]
+      case audit "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
+
+  , testCase "good: add #imm preserves provenance" $ do
+      -- add with immediate preserves provenance from source
+      let src = T.unlines
+            [ "foo:"
+            , "  add x8, x20, #16"  -- x8 = public root + offset
+            , "  ldr x0, [x8]"      -- x8 should be public via provenance
+            , "  ret"
+            ]
+      case audit "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
+
+  , testCase "bad: load clears provenance" $ do
+      -- Loading from memory should clear provenance
+      let src = T.unlines
+            [ "foo:"
+            , "  mov x8, x20"       -- x8 = public
+            , "  ldr x8, [x8]"      -- x8 = unknown (loaded from memory)
+            , "  ldr x0, [x8]"      -- x8 as base should be violation
+            , "  ret"
+            ]
+      case audit "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> do
+          assertEqual "one violation" 1 (length (arViolations ar))
+          case arViolations ar of
+            [v] -> case vReason v of
+              UnknownBase X8 -> pure ()
+              other -> assertFailure $ "wrong reason: " ++ show other
+            _ -> assertFailure "expected one violation"
+
+  , testCase "good: orr with xzr preserves provenance" $ do
+      -- orr with zero register should preserve provenance
+      let src = T.unlines
+            [ "foo:"
+            , "  mov x8, x20"       -- x8 = public
+            , "  orr x9, x8, xzr"   -- x9 = x8 | 0 = copy with provenance
+            , "  ldr x0, [x9]"      -- x9 should be public
+            , "  ret"
+            ]
+      case audit "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
   ]
