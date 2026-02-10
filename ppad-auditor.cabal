@@ -45,7 +45,8 @@ executable auditor
   ghc-options:
       -Wall -O2 -threaded
   build-depends:
-      base
+      aeson
+    , base
     , bytestring
     , optparse-applicative >= 0.16 && < 0.19
     , ppad-auditor

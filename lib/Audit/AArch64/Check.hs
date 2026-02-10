@@ -23,7 +23,6 @@ import Audit.AArch64.CFG
 import Audit.AArch64.Taint
 import Audit.AArch64.Types
 import Data.Text (Text)
-import qualified Data.Text as T
 
 -- | Result of auditing assembly.
 data AuditResult = AuditResult

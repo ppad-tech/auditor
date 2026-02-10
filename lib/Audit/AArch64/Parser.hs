@@ -16,11 +16,11 @@ module Audit.AArch64.Parser (
 
 import Audit.AArch64.Types
 import Control.Monad (void)
-import Data.Char (isAlphaNum, isDigit, isSpace)
+import Data.Char (isAlphaNum)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Void (Void)
-import Text.Megaparsec
+import Text.Megaparsec hiding (ParseError)
 import Text.Megaparsec.Char
 import qualified Text.Megaparsec.Char.Lexer as L
 
@@ -31,10 +31,10 @@ type ParseError = ParseErrorBundle Text Void
 parseAsm :: Text -> Either ParseError [Line]
 parseAsm = parse (many pLine <* eof) "<asm>"
 
--- Space consumer (skips whitespace and comments).
+-- Space consumer (skips horizontal whitespace and comments, not newlines).
 sc :: Parser ()
 sc = L.space
-  space1
+  hspace1
   (L.skipLineComment "//")
   (L.skipBlockComment "/*" "*/")
 
@@ -42,26 +42,23 @@ sc = L.space
 lexeme :: Parser a -> Parser a
 lexeme = L.lexeme sc
 
--- Symbol (alphanumeric + underscore + dot + dollar).
-symbol :: Text -> Parser Text
-symbol = L.symbol sc
-
 -- Parse a single line.
 pLine :: Parser Line
 pLine = do
   pos <- getSourcePos
   let ln = unPos (sourceLine pos)
-  skipMany (satisfy isSpace)
+  hspace  -- Skip leading horizontal whitespace only
   choice
     [ pDirectiveLine ln
-    , pLabelOrInstrLine ln
+    , pLabelLine ln
+    , pInstrLine ln
     , pEmptyLine ln
     ]
 
 pEmptyLine :: Int -> Parser Line
 pEmptyLine ln = do
   void (optional pComment)
-  void (optional eol)
+  void eol  -- Must consume actual newline
   pure (Line ln Nothing Nothing)
 
 pComment :: Parser ()
@@ -76,15 +73,23 @@ pDirectiveLine ln = do
   void (optional eol)
   pure (Line ln Nothing Nothing)
 
-pLabelOrInstrLine :: Int -> Parser Line
-pLabelOrInstrLine ln = do
-  mLabel <- optional (try pLabel)
-  skipMany (satisfy isSpace)
+pLabelLine :: Int -> Parser Line
+pLabelLine ln = do
+  lbl <- try pLabel
+  hspace
   mInstr <- optional pInstr
-  skipMany (satisfy isSpace)
+  hspace
   void (optional pComment)
   void (optional eol)
-  pure (Line ln mLabel mInstr)
+  pure (Line ln (Just lbl) mInstr)
+
+pInstrLine :: Int -> Parser Line
+pInstrLine ln = do
+  instr <- pInstr
+  hspace
+  void (optional pComment)
+  void (optional eol)
+  pure (Line ln Nothing (Just instr))
 
 pLabel :: Parser Text
 pLabel = lexeme $ do
@@ -242,7 +247,7 @@ pComma = void (lexeme (char ','))
 
 pReg :: Parser Reg
 pReg = lexeme $ choice
-  [ pXReg, pWReg, pDReg, pSReg, pQReg, pSpecialReg ]
+  [ try pXReg, try pWReg, try pDReg, try pSReg, try pQReg, pSpecialReg ]
 
 pXReg :: Parser Reg
 pXReg = do
@@ -377,10 +382,10 @@ pShiftAmt = do
 pSymbolRef :: Parser Text
 pSymbolRef = lexeme $ do
   -- Handle =literal, @PAGE, @PAGEOFF suffixes, etc.
-  prefix <- optional (char '=')
+  hasPrefix <- option False (True <$ char '=')
   name <- pIdentifier
   suffix <- optional pSymbolSuffix
-  let base = maybe name (T.cons '=') prefix <> name
+  let base = if hasPrefix then T.cons '=' name else name
   pure (maybe base (base <>) suffix)
 
 pSymbolSuffix :: Parser Text
@@ -407,39 +412,34 @@ pBracketAddr = lexeme $ do
   sc
   base <- pReg
   sc
-  mode <- optional (pComma *> pAddrModeRest base)
+  innerMode <- optional (pComma *> pAddrModeInner)
   sc
   void (char ']')
-  -- Check for pre/post index
+  -- Check for pre-index ! or post-index offset
+  preIdx <- option False (True <$ char '!')
   postIdx <- optional pPostIndex
-  case (mode, postIdx) of
-    (Nothing, Nothing) -> pure (BaseImm base 0)
-    (Nothing, Just imm) -> pure (PostIndex base imm)
-    (Just (Left imm, True), Nothing) -> pure (PreIndex base imm)
-    (Just (Left imm, False), Nothing) -> pure (BaseImm base imm)
-    (Just (Right (r, Nothing), _), Nothing) -> pure (BaseReg base r)
-    (Just (Right (r, Just (Left sh)), _), Nothing) -> pure (BaseRegShift base r sh)
-    (Just (Right (r, Just (Right ext)), _), Nothing) -> pure (BaseRegExtend base r ext)
+  case (innerMode, preIdx, postIdx) of
+    (Nothing, False, Nothing) -> pure (BaseImm base 0)
+    (Nothing, False, Just imm) -> pure (PostIndex base imm)
+    (Just (Left imm), True, Nothing) -> pure (PreIndex base imm)
+    (Just (Left imm), False, Nothing) -> pure (BaseImm base imm)
+    (Just (Right (r, Nothing)), False, Nothing) -> pure (BaseReg base r)
+    (Just (Right (r, Just (Left sh))), False, Nothing) -> pure (BaseRegShift base r sh)
+    (Just (Right (r, Just (Right ext))), False, Nothing) -> pure (BaseRegExtend base r ext)
     _ -> fail "invalid addressing mode"
 
-pAddrModeRest :: Reg -> Parser (Either Integer (Reg, Maybe (Either Shift Extend)), Bool)
-pAddrModeRest _ = do
-  choice
-    [ try pImmOffset
-    , pRegOffset
-    ]
+-- Parse the inner part of [base, ...] after the comma
+pAddrModeInner :: Parser (Either Integer (Reg, Maybe (Either Shift Extend)))
+pAddrModeInner = choice
+  [ Left <$> pImm
+  , Right <$> pRegWithModifier
+  ]
 
-pImmOffset :: Parser (Either Integer (Reg, Maybe (Either Shift Extend)), Bool)
-pImmOffset = do
-  imm <- pImm
-  preIdx <- optional (char '!')
-  pure (Left imm, maybe False (const True) preIdx)
-
-pRegOffset :: Parser (Either Integer (Reg, Maybe (Either Shift Extend)), Bool)
-pRegOffset = do
+pRegWithModifier :: Parser (Reg, Maybe (Either Shift Extend))
+pRegWithModifier = do
   r <- pReg
   modifier <- optional (pComma *> pShiftOrExtend)
-  pure (Right (r, modifier), False)
+  pure (r, modifier)
 
 pShiftOrExtend :: Parser (Either Shift Extend)
 pShiftOrExtend = choice

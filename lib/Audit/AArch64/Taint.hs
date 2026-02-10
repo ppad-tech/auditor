@@ -80,7 +80,7 @@ transfer instr st = case instr of
   -- Move: destination gets source taint
   Mov dst op -> setTaint dst (operandTaint op st) st
   Movz dst _ _ -> setTaint dst Public st  -- Immediate is public
-  Movk dst _ _ -> st  -- Keeps existing value, modifies bits
+  Movk _ _ _ -> st  -- Keeps existing value, modifies bits
   Movn dst _ _ -> setTaint dst Public st  -- Immediate is public
 
   -- Arithmetic: result is join of operand taints

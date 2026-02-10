@@ -36,6 +36,8 @@ module Audit.AArch64 (
   , AuditResult(..)
   , Violation(..)
   , ViolationReason(..)
+  , Reg
+  , regName
 
     -- * Re-exports
   , ParseError
@@ -44,7 +46,7 @@ module Audit.AArch64 (
 import Audit.AArch64.CFG
 import Audit.AArch64.Check
 import Audit.AArch64.Parser
-import Audit.AArch64.Types
+import Audit.AArch64.Types (Reg, Violation(..), ViolationReason(..), regName)
 import qualified Data.ByteString as BS
 import Data.Text (Text)
 import qualified Data.Text as T

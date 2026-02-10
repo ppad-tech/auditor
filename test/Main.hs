@@ -97,7 +97,7 @@ taintTests = testGroup "Taint" [
           -- X0 = X20 (public) + X1 (unknown) -> unknown
           l = Line 1 Nothing (Just (Add X0 X20 (OpReg X1)))
           st' = analyzeLine l st
-      assertEqual "result is public" Public (getTaint X0 st')
+      assertEqual "result is unknown" Unknown (getTaint X0 st')
 
   , testCase "load makes unknown" $ do
       let st = initTaintState

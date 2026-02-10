@@ -225,13 +225,13 @@ data Taint
 instance ToJSON Taint
 
 -- | Join operation for taint lattice (least upper bound).
--- Unknown < Public < Secret
+-- For CT safety: Public only if both are Public.
+-- Order: Public < Unknown < Secret
 joinTaint :: Taint -> Taint -> Taint
-joinTaint Secret _       = Secret
-joinTaint _ Secret       = Secret
-joinTaint Public _       = Public
-joinTaint _ Public       = Public
-joinTaint Unknown Unknown = Unknown
+joinTaint Public Public   = Public
+joinTaint Secret _        = Secret
+joinTaint _ Secret        = Secret
+joinTaint _ _             = Unknown  -- Public+Unknown or Unknown+Unknown
 
 -- | Reason for a violation.
 data ViolationReason
