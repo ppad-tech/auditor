@@ -55,8 +55,7 @@ pLine = do
   hspace  -- Skip leading horizontal whitespace only
   choice
     [ pDirectiveLine ln
-    , pLabelLine ln
-    , pInstrLine ln
+    , pLabelOrInstrLine ln
     , pEmptyLine ln
     ]
 
@@ -78,29 +77,29 @@ pDirectiveLine ln = do
   void (optional eol)
   pure (Line ln Nothing Nothing)
 
-pLabelLine :: Int -> Parser Line
-pLabelLine ln = do
-  lbl <- try pLabel
-  hspace
-  mInstr <- optional pInstr
-  hspace
-  void (optional pComment)
-  void (optional eol)
-  pure (Line ln (Just lbl) mInstr)
-
-pInstrLine :: Int -> Parser Line
-pInstrLine ln = do
-  instr <- pInstr
-  hspace
-  void (optional pComment)
-  void (optional eol)
-  pure (Line ln Nothing (Just instr))
-
-pLabel :: Parser Text
-pLabel = lexeme $ do
+-- Combined parser for label or instruction lines.
+-- Parses the leading identifier once, then branches on ':'.
+pLabelOrInstrLine :: Int -> Parser Line
+pLabelOrInstrLine ln = do
   name <- pIdentifier
-  void (char ':')
-  pure name
+  mColon <- optional (char ':')
+  case mColon of
+    Just _ -> do
+      -- Label line: name is the label
+      sc
+      mInstr <- optional pInstr
+      hspace
+      void (optional pComment)
+      void (optional eol)
+      pure (Line ln (Just name) mInstr)
+    Nothing -> do
+      -- Instruction line: name is the mnemonic
+      sc
+      instr <- parseByMnemonic (T.toLower name)
+      hspace
+      void (optional pComment)
+      void (optional eol)
+      pure (Line ln Nothing (Just instr))
 
 pIdentifier :: Parser Text
 pIdentifier = do
@@ -269,9 +268,26 @@ pRemainingOperands = do
 pComma :: Parser ()
 pComma = void (lexeme (char ','))
 
+-- Dispatch on first character to avoid trying all register types.
 pReg :: Parser Reg
-pReg = lexeme $ choice
-  [ try pXReg, try pWReg, try pDReg, try pSReg, try pQReg, pSpecialReg ]
+pReg = lexeme $ do
+  c <- lookAhead anySingle
+  case c of
+    'x' -> try pXReg <|> (XZR <$ string' "xzr")
+    'X' -> try pXReg <|> (XZR <$ string' "xzr")
+    'w' -> try pWReg <|> (WZR <$ string' "wzr")
+    'W' -> try pWReg <|> (WZR <$ string' "wzr")
+    'd' -> pDReg
+    'D' -> pDReg
+    's' -> try pSReg <|> (SP <$ string' "sp")
+    'S' -> try pSReg <|> (SP <$ string' "sp")
+    'q' -> pQReg
+    'Q' -> pQReg
+    'f' -> X29 <$ string' "fp"
+    'F' -> X29 <$ string' "fp"
+    'l' -> X30 <$ string' "lr"
+    'L' -> X30 <$ string' "lr"
+    _   -> fail "not a register"
 
 pXReg :: Parser Reg
 pXReg = do
@@ -348,30 +364,22 @@ pQReg = do
     28 -> pure Q28; 29 -> pure Q29; 30 -> pure Q30; 31 -> pure Q31
     _  -> fail "invalid q register number"
 
-pSpecialReg :: Parser Reg
-pSpecialReg = choice
-  [ SP  <$ string' "sp"
-  , XZR <$ string' "xzr"
-  , WZR <$ string' "wzr"
-  , X29 <$ string' "fp"   -- fp is alias for x29
-  , X30 <$ string' "lr"   -- lr is alias for x30
-  ]
-
 pOperand :: Parser Operand
 pOperand = choice
   [ try (OpAddr <$> pAddrMode)
-  , try pShiftedRegOp
+  , try pRegOrShiftedReg
   , OpImm <$> pImm
-  , OpReg <$> pReg
   , OpLabel <$> pSymbolRef
   ]
 
-pShiftedRegOp :: Parser Operand
-pShiftedRegOp = do
+-- Parse register once, then optionally check for shift suffix.
+pRegOrShiftedReg :: Parser Operand
+pRegOrShiftedReg = do
   r <- pReg
-  pComma
-  sh <- pShift
-  pure (OpShiftedReg r sh)
+  mShift <- optional (pComma *> pShift)
+  pure $ case mShift of
+    Just sh -> OpShiftedReg r sh
+    Nothing -> OpReg r
 
 pImm :: Parser Integer
 pImm = lexeme $ do
@@ -435,9 +443,11 @@ pAddend = do
 pCondCode :: Parser Text
 pCondCode = lexeme $ takeWhile1P Nothing isAlphaNum
 
+-- Dispatch by first char: '=' for literal, '[' for bracket address.
+-- No try needed since char '=' doesn't consume on failure.
 pAddrMode :: Parser AddrMode
 pAddrMode = choice
-  [ try pLiteralAddr
+  [ pLiteralAddr
   , pBracketAddr
   ]
 

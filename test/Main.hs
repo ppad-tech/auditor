@@ -84,6 +84,63 @@ parserTests = testGroup "Parser" [
         Right lns -> case lineInstr (safeHead lns) of
           Just (Ldr X8 (BaseSymbol X8 "_foo@GOTPAGEOFF")) -> pure ()
           other -> assertFailure $ "unexpected: " ++ show other
+
+  , testCase "parse shifted register operand" $ do
+      let src = "add x0, x1, x2, lsl #3\n"
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> case lineInstr (safeHead lns) of
+          Just (Add X0 X1 (OpShiftedReg X2 (LSL 3))) -> pure ()
+          other -> assertFailure $ "unexpected: " ++ show other
+
+  , testCase "parse plain register operand" $ do
+      let src = "add x0, x1, x2\n"
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> case lineInstr (safeHead lns) of
+          Just (Add X0 X1 (OpReg X2)) -> pure ()
+          other -> assertFailure $ "unexpected: " ++ show other
+
+  , testCase "parse literal address" $ do
+      let src = "ldr x0, =foo\n"
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> case lineInstr (safeHead lns) of
+          Just (Ldr X0 (Literal "foo")) -> pure ()
+          other -> assertFailure $ "unexpected: " ++ show other
+
+  , testCase "parse all register types" $ do
+      let src = T.unlines
+            [ "mov x0, x1"
+            , "mov w0, w1"
+            , "mov d0, d1"    -- Other mnemonic treated as fallback
+            , "mov s0, s1"
+            , "mov q0, q1"
+            , "mov x0, sp"
+            , "mov x0, xzr"
+            , "mov w0, wzr"
+            , "mov x0, fp"
+            , "mov x0, lr"
+            ]
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> assertEqual "parsed all lines" 10 (length lns)
+
+  , testCase "parse label with instruction" $ do
+      let src = "foo: mov x0, x1\n"
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> case safeHead lns of
+          Line _ (Just "foo") (Just (Mov X0 (OpReg X1))) -> pure ()
+          other -> assertFailure $ "unexpected: " ++ show other
+
+  , testCase "parse instruction without label" $ do
+      let src = "  mov x0, x1\n"
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> case safeHead lns of
+          Line _ Nothing (Just (Mov X0 (OpReg X1))) -> pure ()
+          other -> assertFailure $ "unexpected: " ++ show other
   ]
 
 safeHead :: [a] -> a
