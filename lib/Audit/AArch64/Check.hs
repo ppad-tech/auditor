@@ -78,7 +78,7 @@ checkBlock sym st0 lns = go [] 0 0 st0 lns
     go !vs !lc !ma st (l:ls) =
       let (vs', ma') = checkLineStrict sym st l
           st' = analyzeLine l st
-      in  go (vs' ++ vs) (lc + 1) (ma + ma') st' ls
+      in  go (foldl' (flip (:)) vs vs') (lc + 1) (ma + ma') st' ls
 
 -- | Check a single line, returning violations and memory access count.
 checkLineStrict :: Text -> TaintState -> Line -> ([Violation], Int)
@@ -217,7 +217,7 @@ checkBlockWithSummary sym summaries st0 lns = go [] 0 0 st0 lns
                 Just summ -> applySummary summ st
                 Nothing   -> analyzeLine l st
               _ -> analyzeLine l st
-      in  go (vs' ++ vs) (lc + 1) (ma + ma') st' ls
+      in  go (foldl' (flip (:)) vs vs') (lc + 1) (ma + ma') st' ls
 
 -- | Check entire CFG with taint config.
 checkCFGWithConfig :: TaintConfig -> Text -> CFG -> AuditResult
