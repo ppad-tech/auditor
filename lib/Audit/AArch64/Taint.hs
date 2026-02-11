@@ -76,6 +76,8 @@ data TaintState = TaintState
     -- ^ Stack slot provenance (keyed by SP offset)
   , tsKind      :: !(Map Reg RegKind)
     -- ^ Register kinds (pointer vs scalar)
+  , tsStackKind :: !(IntMap RegKind)
+    -- ^ Stack slot kinds (keyed by SP offset)
   } deriving (Eq, Show)
 
 -- | GHC 9.10.3 AArch64 public root registers.
@@ -111,6 +113,7 @@ emptyTaintState = TaintState
   , tsProv      = Map.empty
   , tsStackProv = IM.empty
   , tsKind      = Map.empty
+  , tsStackKind = IM.empty
   }
 
 -- | Initial taint state with public roots marked.
@@ -122,6 +125,7 @@ initTaintState = TaintState
   , tsProv      = Map.fromList [(r, ProvPublic) | r <- publicRoots]
   , tsStackProv = IM.empty
   , tsKind      = Map.fromList [(r, KindPtr) | r <- publicRoots]
+  , tsStackKind = IM.empty
   }
 
 -- | Seed argument registers according to policy.
@@ -414,28 +418,32 @@ setTaintLoad dst st
     isPublicRoot r = r `elem` publicRoots
 
 -- | Set taint for a loaded value from a known stack slot.
--- If we have tracked taint/provenance at this offset, use it; else Unknown.
--- Loaded values are KindScalar unless they're public roots (which are Ptr).
+-- If we have tracked taint/provenance/kind at this offset, use it; else Unknown.
+-- Public roots always get Public/ProvPublic/KindPtr.
 setTaintLoadStack :: Reg -> Int -> TaintState -> TaintState
 setTaintLoadStack dst offset st
   | isPublicRoot dst = setTaintProvKind dst Public ProvPublic KindPtr st
   | otherwise =
       let taint = IM.findWithDefault Unknown offset (tsStack st)
           prov  = IM.findWithDefault ProvUnknown offset (tsStackProv st)
-      in  setTaintProvKind dst taint prov KindScalar st
+          kind  = IM.findWithDefault KindUnknown offset (tsStackKind st)
+      in  setTaintProvKind dst taint prov kind st
   where
     isPublicRoot r = r `elem` publicRoots
 
--- | Store both taint and provenance to a stack slot.
-setStackTaintProv :: Int -> Taint -> Provenance -> TaintState -> TaintState
-setStackTaintProv offset t p st = st
+-- | Store taint, provenance, and kind to a stack slot.
+setStackTaintProvKind :: Int -> Taint -> Provenance -> RegKind -> TaintState
+                      -> TaintState
+setStackTaintProvKind offset t p k st = st
   { tsStack     = IM.insert offset t (tsStack st)
   , tsStackProv = IM.insert offset p (tsStackProv st)
+  , tsStackKind = IM.insert offset k (tsStackKind st)
   }
 
--- | Clear all stack slot taints and provenance (when SP is modified).
+-- | Clear all stack slot taints, provenance, and kinds (when SP is modified).
 clearStackMap :: TaintState -> TaintState
-clearStackMap st = st { tsStack = IM.empty, tsStackProv = IM.empty }
+clearStackMap st = st
+  { tsStack = IM.empty, tsStackProv = IM.empty, tsStackKind = IM.empty }
 
 -- | Update register taint, provenance, and kind, clearing stack map if SP.
 updateWithSpCheckProvKind :: Reg -> Taint -> Provenance -> RegKind
@@ -450,15 +458,24 @@ storeToStack :: Reg -> AddrMode -> TaintState -> TaintState
 storeToStack src addr st = case addr of
   BaseImm SP imm ->
     let off = fromInteger imm
-    in  setStackTaintProv off (getTaint src st) (getProvenance src st) st
+        t = getTaint src st
+        p = getProvenance src st
+        k = getKind src st
+    in  setStackTaintProvKind off t p k st
   PreIndex SP imm ->
     -- Store at sp+imm, then SP changes
     let off = fromInteger imm
-        st' = setStackTaintProv off (getTaint src st) (getProvenance src st) st
+        t = getTaint src st
+        p = getProvenance src st
+        k = getKind src st
+        st' = setStackTaintProvKind off t p k st
     in  clearStackMap st'
   PostIndex SP _ ->
     -- Store at sp, then SP changes (offset 0)
-    let st' = setStackTaintProv 0 (getTaint src st) (getProvenance src st) st
+    let t = getTaint src st
+        p = getProvenance src st
+        k = getKind src st
+        st' = setStackTaintProvKind 0 t p k st
     in  clearStackMap st'
   _ -> st  -- Non-SP stores don't affect stack tracking
 
@@ -469,22 +486,24 @@ storePairToStack :: Reg -> Reg -> AddrMode -> TaintState -> TaintState
 storePairToStack src1 src2 addr st = case addr of
   BaseImm SP imm ->
     let off = fromInteger imm
-        st' = setStackTaintProv off (getTaint src1 st) (getProvenance src1 st)
-                (setStackTaintProv (off + 8) (getTaint src2 st)
-                                   (getProvenance src2 st) st)
-    in  st'
+        t1 = getTaint src1 st; p1 = getProvenance src1 st; k1 = getKind src1 st
+        t2 = getTaint src2 st; p2 = getProvenance src2 st; k2 = getKind src2 st
+    in  setStackTaintProvKind off t1 p1 k1
+          (setStackTaintProvKind (off + 8) t2 p2 k2 st)
   PreIndex SP imm ->
     -- Store at sp+imm and sp+imm+8, then SP changes
     let off = fromInteger imm
-        st' = setStackTaintProv off (getTaint src1 st) (getProvenance src1 st)
-                (setStackTaintProv (off + 8) (getTaint src2 st)
-                                   (getProvenance src2 st) st)
+        t1 = getTaint src1 st; p1 = getProvenance src1 st; k1 = getKind src1 st
+        t2 = getTaint src2 st; p2 = getProvenance src2 st; k2 = getKind src2 st
+        st' = setStackTaintProvKind off t1 p1 k1
+                (setStackTaintProvKind (off + 8) t2 p2 k2 st)
     in  clearStackMap st'
   PostIndex SP _ ->
     -- Store at sp and sp+8, then SP changes
-    let st' = setStackTaintProv 0 (getTaint src1 st) (getProvenance src1 st)
-                (setStackTaintProv 8 (getTaint src2 st)
-                                   (getProvenance src2 st) st)
+    let t1 = getTaint src1 st; p1 = getProvenance src1 st; k1 = getKind src1 st
+        t2 = getTaint src2 st; p2 = getProvenance src2 st; k2 = getKind src2 st
+        st' = setStackTaintProvKind 0 t1 p1 k1
+                (setStackTaintProvKind 8 t2 p2 k2 st)
     in  clearStackMap st'
   _ -> st
 
@@ -623,6 +642,7 @@ joinTaintState a b = TaintState
   , tsProv      = Map.unionWith joinProvenance (tsProv a) (tsProv b)
   , tsStackProv = IM.unionWith joinProvenance (tsStackProv a) (tsStackProv b)
   , tsKind      = Map.unionWith joinKind (tsKind a) (tsKind b)
+  , tsStackKind = IM.unionWith joinKind (tsStackKind a) (tsStackKind b)
   }
 
 -- | Run forward dataflow analysis over a CFG.
@@ -683,6 +703,7 @@ initSummary = FuncSummary $ TaintState
   , tsProv      = Map.fromList [ (r, ProvUnknown) | r <- callerSavedRegs ]
   , tsStackProv = IM.empty
   , tsKind      = Map.fromList [ (r, KindUnknown) | r <- callerSavedRegs ]
+  , tsStackKind = IM.empty
   }
 
 -- | Caller-saved registers per AArch64 ABI.

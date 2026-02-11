@@ -366,6 +366,43 @@ auditTests = testGroup "Audit" [
               other -> assertFailure $ "wrong reason: " ++ show other
             _ -> assertFailure "expected one violation"
 
+  , testCase "good: pointer spill/reload preserves kind" $ do
+      -- A pointer (from adrp) spilled and reloaded should stay KindPtr
+      -- and be usable as a base via provenance upgrade
+      let src = T.unlines
+            [ "foo:"
+            , "  adrp x8, _const@PAGE"   -- x8 = Public, ProvPublic, KindPtr
+            , "  str x8, [sp, #16]"      -- Spill pointer to stack
+            , "  ldr x9, [sp, #16]"      -- Reload: Unknown, ProvPublic, KindPtr
+            , "  ldr x0, [x9]"           -- Use as base - allowed via provenance
+            , "  ret"
+            ]
+      case audit "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
+
+  , testCase "bad: scalar spill/reload doesn't upgrade kind" $ do
+      -- A scalar (loaded value) spilled and reloaded should stay KindScalar
+      -- even with public provenance, should not be usable as base
+      let src = T.unlines
+            [ "foo:"
+            , "  ldr x8, [x20]"          -- x8 = Unknown, ProvUnknown, KindScalar
+            , "  add x8, x20, x8"        -- x8 = Unknown, ProvPublic, KindScalar
+            , "  str x8, [sp, #16]"      -- Spill scalar to stack
+            , "  ldr x9, [sp, #16]"      -- Reload: Unknown, ProvPublic, KindScalar
+            , "  ldr x0, [x9]"           -- Use as base - violation!
+            , "  ret"
+            ]
+      case audit "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> do
+          assertEqual "one violation" 1 (length (arViolations ar))
+          case arViolations ar of
+            [v] -> case vReason v of
+              UnknownBase X9 -> pure ()
+              other -> assertFailure $ "wrong reason: " ++ show other
+            _ -> assertFailure "expected one violation"
+
   , testCase "good: GOT/PLT pattern" $ do
       -- GOTPAGEOFF pattern: adrp + ldr from GOT should produce public
       let src = T.unlines
