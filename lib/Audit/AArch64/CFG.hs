@@ -165,8 +165,8 @@ hasFallthrough bb = case lastInstrOf bb of
       [] -> Nothing
       ls -> lineInstr (last ls)
 
--- | Check if a label is a function entry (not a local LLVM label).
--- Function labels start with _ or don't have LBB/Lloh prefixes.
+-- | Check if a label is a function entry (not a local label).
+-- Function labels start with _ or don't have LBB/Lloh/Lc prefixes.
 isFunctionLabel :: Text -> Bool
 isFunctionLabel lbl
   | T.isPrefixOf "LBB" lbl  = False  -- LLVM basic block
@@ -174,6 +174,9 @@ isFunctionLabel lbl
   | T.isPrefixOf "LCPI" lbl = False  -- LLVM constant pool
   | T.isPrefixOf "ltmp" lbl = False  -- LLVM temporary
   | T.isPrefixOf "l_" lbl   = False  -- Local label
+  | T.isPrefixOf "Lc" lbl   = False  -- NCG local label (GHC)
+  | T.isPrefixOf "Ls" lbl   = False  -- NCG local label (GHC)
+  | T.isPrefixOf "Lu" lbl   = False  -- NCG local label (GHC)
   | otherwise               = True   -- Likely a function
 
 -- | Get all function entry labels in the CFG.
