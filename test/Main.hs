@@ -526,6 +526,71 @@ auditTests = testGroup "Audit" [
               SecretIndex X9 -> pure ()
               other -> assertFailure $ "wrong reason: " ++ show other
             _ -> assertFailure "expected one violation"
+
+  -- Refined heap slot tests (Stage 2)
+  , testCase "good: refined heap slot preserves public at different offset" $ do
+      -- Store secret to offset 0, public to offset 8
+      -- Load from offset 8 should get public (refined tracking)
+      let src = T.unlines
+            [ "_foo:"
+            , "  adrp x8, _const@PAGE"  -- x8 = public pointer
+            , "  str x0, [x21]"         -- Store secret to offset 0
+            , "  str x8, [x21, #8]"     -- Store public pointer to offset 8
+            , "  ldr x9, [x21, #8]"     -- Load from offset 8 -> should be public
+            , "  ldr x10, [x9]"         -- Use as base - should be safe
+            , "  ret"
+            ]
+          cfg = TaintConfig $ Map.singleton "_foo"
+                  (ArgPolicy (Set.singleton X0) Set.empty)
+      case auditWithConfig cfg "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
+
+  , testCase "bad: refined heap slot preserves secret at its offset" $ do
+      -- Store public to offset 0, secret to offset 8
+      -- Load from offset 8 should get secret (refined tracking)
+      let src = T.unlines
+            [ "_foo:"
+            , "  adrp x8, _const@PAGE"  -- x8 = public pointer
+            , "  str x8, [x21]"         -- Store public to offset 0
+            , "  str x0, [x21, #8]"     -- Store secret to offset 8
+            , "  ldr x9, [x21, #8]"     -- Load from offset 8 -> should be secret
+            , "  ldr x10, [x20, x9]"    -- Use as index -> violation
+            , "  ret"
+            ]
+          cfg = TaintConfig $ Map.singleton "_foo"
+                  (ArgPolicy (Set.singleton X0) Set.empty)
+      case auditWithConfig cfg "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> do
+          assertEqual "one violation" 1 (length (arViolations ar))
+          case arViolations ar of
+            [v] -> case vReason v of
+              SecretIndex X9 -> pure ()
+              other -> assertFailure $ "wrong reason: " ++ show other
+            _ -> assertFailure "expected one violation"
+
+  , testCase "bad: refined heap slot falls back for unknown offset" $ do
+      -- Store secret at known offset, load from unknown offset
+      -- Load should get coarse heap taint (secret)
+      let src = T.unlines
+            [ "_foo:"
+            , "  str x0, [x21]"         -- Store secret to offset 0
+            , "  ldr x9, [x21, #16]"    -- Load from offset 16 (no slot) -> coarse
+            , "  ldr x10, [x20, x9]"    -- Use as index -> violation
+            , "  ret"
+            ]
+          cfg = TaintConfig $ Map.singleton "_foo"
+                  (ArgPolicy (Set.singleton X0) Set.empty)
+      case auditWithConfig cfg "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> do
+          assertEqual "one violation" 1 (length (arViolations ar))
+          case arViolations ar of
+            [v] -> case vReason v of
+              SecretIndex X9 -> pure ()
+              other -> assertFailure $ "wrong reason: " ++ show other
+            _ -> assertFailure "expected one violation"
   ]
 
 -- Inter-procedural tests

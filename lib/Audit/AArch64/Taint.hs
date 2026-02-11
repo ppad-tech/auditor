@@ -67,6 +67,7 @@ import Data.Text (Text)
 -- and register kinds (pointer vs scalar) for safe provenance upgrades.
 -- Tracks both hardware stack (SP) and STG stack (X20) slots separately.
 -- A coarse heap bucket captures taint for non-stack memory accesses.
+-- A refined heap slot map tracks [base, #imm] accesses for public pointers.
 data TaintState = TaintState
   { tsRegs        :: !(Map Reg Taint)
     -- ^ Register taints
@@ -92,6 +93,8 @@ data TaintState = TaintState
     -- ^ Coarse heap provenance bucket
   , tsHeapKind    :: !RegKind
     -- ^ Coarse heap kind bucket
+  , tsHeapSlots   :: !(Map (Reg, Int) (Taint, Provenance, RegKind))
+    -- ^ Refined heap slots keyed by (base register, offset)
   } deriving (Eq, Show)
 
 -- | GHC 9.10.3 AArch64 public root registers.
@@ -134,6 +137,7 @@ emptyTaintState = TaintState
   , tsHeapTaint    = Unknown
   , tsHeapProv     = ProvUnknown
   , tsHeapKind     = KindUnknown
+  , tsHeapSlots    = Map.empty
   }
 
 -- | Initial taint state with public roots marked.
@@ -153,6 +157,7 @@ initTaintState = TaintState
   , tsHeapTaint    = Unknown
   , tsHeapProv     = ProvUnknown
   , tsHeapKind     = KindUnknown
+  , tsHeapSlots    = Map.empty
   }
 
 -- | Seed argument registers according to policy.
@@ -431,6 +436,8 @@ setTaintProvKind r t p k st = st
   { tsRegs = Map.insert r t (tsRegs st)
   , tsProv = Map.insert r p (tsProv st)
   , tsKind = Map.insert r k (tsKind st)
+  -- Clear heap slots keyed by this register (they refer to old value)
+  , tsHeapSlots = Map.filterWithKey (\(base, _) _ -> base /= r) (tsHeapSlots st)
   }
 
 -- | Set taint for a loaded value from the heap bucket.
@@ -441,6 +448,20 @@ setTaintLoadHeap dst st
   | isPublicRoot dst = setTaintProvKind dst Public ProvPublic KindPtr st
   | otherwise        = setTaintProvKind dst (tsHeapTaint st) (tsHeapProv st)
                          (tsHeapKind st) st
+  where
+    isPublicRoot r = r `elem` publicRoots
+
+-- | Set taint for a loaded value from a refined heap slot if available.
+-- If the slot (base, offset) exists in the refined map, use it.
+-- Otherwise fall back to the coarse heap bucket.
+-- Public roots always get Public/ProvPublic/KindPtr.
+setTaintLoadHeapSlot :: Reg -> Reg -> Int -> TaintState -> TaintState
+setTaintLoadHeapSlot dst base off st
+  | isPublicRoot dst = setTaintProvKind dst Public ProvPublic KindPtr st
+  | otherwise = case getHeapSlot base off st of
+      Just (t, p, k) -> setTaintProvKind dst t p k st
+      Nothing        -> setTaintProvKind dst (tsHeapTaint st) (tsHeapProv st)
+                          (tsHeapKind st) st
   where
     isPublicRoot r = r `elem` publicRoots
 
@@ -494,6 +515,22 @@ joinHeapBucket t p k st = st
   , tsHeapProv  = joinProvenance (tsHeapProv st) p
   , tsHeapKind  = joinKind (tsHeapKind st) k
   }
+
+-- | Check if a register qualifies as a public pointer for refined heap tracking.
+-- Must be KindPtr with ProvPublic provenance.
+isPublicPointer :: Reg -> TaintState -> Bool
+isPublicPointer r st =
+  getKind r st == KindPtr && getProvenance r st == ProvPublic
+
+-- | Set a heap slot for a (base, offset) pair.
+setHeapSlot :: Reg -> Int -> Taint -> Provenance -> RegKind -> TaintState
+            -> TaintState
+setHeapSlot base off t p k st = st
+  { tsHeapSlots = Map.insert (base, off) (t, p, k) (tsHeapSlots st) }
+
+-- | Get a heap slot for a (base, offset) pair, if it exists.
+getHeapSlot :: Reg -> Int -> TaintState -> Maybe (Taint, Provenance, RegKind)
+getHeapSlot base off st = Map.lookup (base, off) (tsHeapSlots st)
 
 -- | Set taint for a loaded value from a known STG stack slot.
 -- If we have tracked taint/provenance/kind at this offset, use it; else Unknown.
@@ -566,7 +603,16 @@ storeToStack src addr st = case addr of
         k = getKind src st
         st' = setStgStackTaintProvKind 0 t p k st
     in  clearStgStackMap st'
-  -- Non-stack stores: join source taint into heap bucket
+  -- Refined heap slot: [base, #imm] where base is a public pointer
+  BaseImm base imm
+    | isPublicPointer base st ->
+        let off = fromInteger imm
+            t = getTaint src st
+            p = getProvenance src st
+            k = getKind src st
+            -- Update both refined slot and coarse bucket for soundness
+        in  setHeapSlot base off t p k (joinHeapBucket t p k st)
+  -- Other non-stack stores: join source taint into heap bucket only
   _ -> let t = getTaint src st
            p = getProvenance src st
            k = getKind src st
@@ -621,7 +667,17 @@ storePairToStack src1 src2 addr st = case addr of
         st' = setStgStackTaintProvKind 0 t1 p1 k1
                 (setStgStackTaintProvKind 8 t2 p2 k2 st)
     in  clearStgStackMap st'
-  -- Non-stack stores: join both sources into heap bucket
+  -- Refined heap slot: [base, #imm] where base is a public pointer
+  BaseImm base imm
+    | isPublicPointer base st ->
+        let off = fromInteger imm
+            t1 = getTaint src1 st; p1 = getProvenance src1 st; k1 = getKind src1 st
+            t2 = getTaint src2 st; p2 = getProvenance src2 st; k2 = getKind src2 st
+            -- Update refined slots and coarse bucket
+            st1 = setHeapSlot base off t1 p1 k1 st
+            st2 = setHeapSlot base (off + 8) t2 p2 k2 st1
+        in  joinHeapBucket t1 p1 k1 (joinHeapBucket t2 p2 k2 st2)
+  -- Other non-stack stores: join both sources into heap bucket only
   _ -> let t1 = getTaint src1 st; p1 = getProvenance src1 st; k1 = getKind src1 st
            t2 = getTaint src2 st; p2 = getProvenance src2 st; k2 = getKind src2 st
        in  joinHeapBucket t1 p1 k1 (joinHeapBucket t2 p2 k2 st)
@@ -655,7 +711,11 @@ loadFromStack dst addr st = case addr of
     setTaintProv dst Public ProvPublic st  -- GOT/PLT entry -> address
   Literal _ ->
     setTaintProv dst Public ProvPublic st  -- PC-relative literal -> address
-  -- Other loads: read from heap bucket
+  -- Refined heap slot: [base, #imm] where base is a public pointer
+  BaseImm base imm
+    | isPublicPointer base st ->
+        setTaintLoadHeapSlot dst base (fromInteger imm) st
+  -- Other loads: read from coarse heap bucket
   _ -> setTaintLoadHeap dst st
 
 -- | Load pair from stack if address is [sp, #imm] or [x20, #imm].
@@ -691,7 +751,13 @@ loadPairFromStack dst1 dst2 addr st = case addr of
     let off = fromInteger imm
         st' = setTaintLoadStgStack dst1 off (setTaintLoadStgStack dst2 (off+8) st)
     in  clearStgStackMap st'
-  -- Other loads: read from heap bucket
+  -- Refined heap slot: [base, #imm] where base is a public pointer
+  BaseImm base imm
+    | isPublicPointer base st ->
+        let off = fromInteger imm
+        in  setTaintLoadHeapSlot dst1 base off
+              (setTaintLoadHeapSlot dst2 base (off + 8) st)
+  -- Other loads: read from coarse heap bucket
   _ -> setTaintLoadHeap dst1 (setTaintLoadHeap dst2 st)
 
 -- | Get taint of an operand.
@@ -805,7 +871,11 @@ joinTaintState a b = TaintState
   , tsHeapTaint    = joinTaint (tsHeapTaint a) (tsHeapTaint b)
   , tsHeapProv     = joinProvenance (tsHeapProv a) (tsHeapProv b)
   , tsHeapKind     = joinKind (tsHeapKind a) (tsHeapKind b)
+  , tsHeapSlots    = Map.unionWith joinSlot (tsHeapSlots a) (tsHeapSlots b)
   }
+  where
+    joinSlot (t1, p1, k1) (t2, p2, k2) =
+      (joinTaint t1 t2, joinProvenance p1 p2, joinKind k1 k2)
 
 -- | Run forward dataflow analysis over a CFG.
 -- Returns the IN taint state for each block (indexed by block number).
@@ -872,6 +942,7 @@ initSummary = FuncSummary $ TaintState
   , tsHeapTaint    = Unknown
   , tsHeapProv     = ProvUnknown
   , tsHeapKind     = KindUnknown
+  , tsHeapSlots    = Map.empty
   }
 
 -- | Caller-saved registers per AArch64 ABI.
