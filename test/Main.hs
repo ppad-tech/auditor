@@ -403,6 +403,70 @@ auditTests = testGroup "Audit" [
               other -> assertFailure $ "wrong reason: " ++ show other
             _ -> assertFailure "expected one violation"
 
+  -- STG stack (x20-relative) spill/reload tests
+  , testCase "good: STG stack spill/reload preserves public" $ do
+      -- Public value stored to STG stack (x20), then reloaded, stays public
+      let src = T.unlines
+            [ "foo:"
+            , "  adrp x8, _const@PAGE"   -- x8 = Public, ProvPublic, KindPtr
+            , "  str x8, [x20, #8]"      -- Store to STG stack slot
+            , "  ldr x9, [x20, #8]"      -- Reload from STG stack
+            , "  ldr x0, [x9]"           -- Use as base - should be public
+            , "  ret"
+            ]
+      case audit "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
+
+  , testCase "bad: STG stack spill/reload preserves unknown" $ do
+      -- Unknown value stored to STG stack, then reloaded, stays unknown
+      let src = T.unlines
+            [ "foo:"
+            , "  ldr x8, [x20]"          -- x8 = unknown (loaded from STG stack)
+            , "  str x8, [x20, #16]"     -- Store unknown to STG stack slot
+            , "  ldr x9, [x20, #16]"     -- Reload the unknown value
+            , "  ldr x0, [x9]"           -- Use as base - violation!
+            , "  ret"
+            ]
+      case audit "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> do
+          assertEqual "one violation" 1 (length (arViolations ar))
+          case arViolations ar of
+            [v] -> case vReason v of
+              UnknownBase X9 -> pure ()
+              other -> assertFailure $ "wrong reason: " ++ show other
+            _ -> assertFailure "expected one violation"
+
+  , testCase "good: STG stack pointer spill preserves kind" $ do
+      -- A pointer spilled to STG stack and reloaded should stay KindPtr
+      let src = T.unlines
+            [ "foo:"
+            , "  adrp x8, _const@PAGE"   -- x8 = Public, ProvPublic, KindPtr
+            , "  str x8, [x20, #24]"     -- Spill pointer to STG stack
+            , "  ldr x9, [x20, #24]"     -- Reload: Unknown, ProvPublic, KindPtr
+            , "  ldr x0, [x9]"           -- Use as base - allowed via provenance
+            , "  ret"
+            ]
+      case audit "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
+
+  , testCase "good: STG stack pre-indexed load preserves taint" $ do
+      -- Pre-indexed load from STG stack should restore tracked taint
+      -- ldr x8, [x20, #16]! loads from x20+16, then updates x20
+      let src = T.unlines
+            [ "foo:"
+            , "  adrp x8, _const@PAGE"   -- x8 = Public, ProvPublic, KindPtr
+            , "  str x8, [x20, #16]"     -- Store pointer to STG stack slot 16
+            , "  ldr x9, [x20, #16]!"    -- Pre-indexed load from slot 16
+            , "  ldr x0, [x9]"           -- Use as base - should be public
+            , "  ret"
+            ]
+      case audit "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
+
   , testCase "good: GOT/PLT pattern" $ do
       -- GOTPAGEOFF pattern: adrp + ldr from GOT should produce public
       let src = T.unlines
