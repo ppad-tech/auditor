@@ -41,6 +41,10 @@ module Audit.AArch64.Taint (
   ) where
 
 import Audit.AArch64.CFG
+  ( BasicBlock(..), CFG(..)
+  , blockSuccessors, functionLabels, functionBlocks
+  , buildFunctionBlocksMap, buildCallerMap
+  )
 import Audit.AArch64.Types
   ( Reg(..), Instr(..), Line(..), Operand(..), AddrMode(..)
   , Taint(..), joinTaint, Provenance(..), joinProvenance
@@ -710,7 +714,7 @@ runFunctionBlocks cfg (entryIdx:rest) summaries = go initWorklist initIn IM.empt
 
     propagate [] _ wl ins = (wl, ins)
     propagate (s:ss) out wl ins =
-      let oldIn = IM.findWithDefault initTaintState s ins
+      let oldIn = IM.findWithDefault emptyTaintState s ins
           newIn = joinTaintState oldIn out
           ins' = IM.insert s newIn ins
           wl' = if oldIn /= newIn then IS.insert s wl else wl
@@ -737,37 +741,36 @@ transferWithSummary instr st summaries = case instr of
 
 -- | Run inter-procedural fixpoint analysis.
 -- Returns summaries for all functions.
+-- Precomputes caches for function blocks and callers.
 runInterProc :: CFG -> Map Text FuncSummary
 runInterProc cfg = go initSummaries (Set.fromList funcs)
   where
     funcs = functionLabels cfg
     initSummaries = Map.fromList [(f, initSummary) | f <- funcs]
 
+    -- Precompute caches once
+    funcBlocksCache = buildFunctionBlocksMap cfg
+    callerMapCache = buildCallerMap cfg funcBlocksCache
+
+    lookupBlocks f = Map.findWithDefault [] f funcBlocksCache
+    lookupCallers f = Map.findWithDefault [] f callerMapCache
+
     go summaries worklist
       | Set.null worklist = summaries
       | otherwise =
           let (func, worklist') = Set.deleteFindMin worklist
-              blockIdxs = functionBlocks cfg func
+              blockIdxs = lookupBlocks func
               outState = runFunctionDataflow cfg blockIdxs summaries
               newSumm = FuncSummary outState
               oldSumm = Map.findWithDefault initSummary func summaries
               changed = newSumm /= oldSumm
               summaries' = Map.insert func newSumm summaries
               -- If changed, re-analyze callers
-              callers = findCallers cfg func
+              callers = lookupCallers func
               worklist'' = if changed
                            then foldr Set.insert worklist' callers
                            else worklist'
           in  go summaries' worklist''
-
--- | Find functions that call the given target.
-findCallers :: CFG -> Text -> [Text]
-findCallers cfg target =
-  [ caller | caller <- functionLabels cfg
-           , target `elem` callees caller ]
-  where
-    callGraph = buildCallGraph cfg
-    callees f = Map.findWithDefault [] f callGraph
 
 -- ---------------------------------------------------------------------
 -- Config-aware dataflow analysis
@@ -829,24 +832,32 @@ runDataflowWithConfig tcfg cfg
       in  propagate ss out wl' ins'
 
 -- | Run inter-procedural analysis with taint config.
+-- Precomputes caches for function blocks and callers.
 runInterProcWithConfig :: TaintConfig -> CFG -> Map Text FuncSummary
 runInterProcWithConfig tcfg cfg = go initSummaries (Set.fromList funcs)
   where
     funcs = functionLabels cfg
     initSummaries = Map.fromList [(f, initSummary) | f <- funcs]
 
+    -- Precompute caches once
+    funcBlocksCache = buildFunctionBlocksMap cfg
+    callerMapCache = buildCallerMap cfg funcBlocksCache
+
+    lookupBlocks f = Map.findWithDefault [] f funcBlocksCache
+    lookupCallers f = Map.findWithDefault [] f callerMapCache
+
     go summaries worklist
       | Set.null worklist = summaries
       | otherwise =
           let (func, worklist') = Set.deleteFindMin worklist
-              blockIdxs = functionBlocks cfg func
+              blockIdxs = lookupBlocks func
               outState = runFunctionDataflowWithConfig tcfg cfg func
                            blockIdxs summaries
               newSumm = FuncSummary outState
               oldSumm = Map.findWithDefault initSummary func summaries
               changed = newSumm /= oldSumm
               summaries' = Map.insert func newSumm summaries
-              callers = findCallers cfg func
+              callers = lookupCallers func
               worklist'' = if changed
                            then foldr Set.insert worklist' callers
                            else worklist'
@@ -905,7 +916,7 @@ runFunctionBlocksWithEntry cfg (entryIdx:rest) summaries entryState =
 
     propagate [] _ wl ins = (wl, ins)
     propagate (s:ss) out wl ins =
-      let oldIn = IM.findWithDefault entryState s ins
+      let oldIn = IM.findWithDefault emptyTaintState s ins
           newIn = joinTaintState oldIn out
           ins' = IM.insert s newIn ins
           wl' = if oldIn /= newIn then IS.insert s wl else wl

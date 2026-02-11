@@ -21,6 +21,9 @@ module Audit.AArch64.CFG (
   , functionLabels
   , callTargets
   , buildCallGraph
+    -- * Cached analysis structures
+  , buildFunctionBlocksMap
+  , buildCallerMap
   ) where
 
 import Audit.AArch64.Types
@@ -165,6 +168,13 @@ hasFallthrough bb = case lastInstrOf bb of
       [] -> Nothing
       ls -> lineInstr (last ls)
 
+-- | Check if a label is an NCG-internal label (not a function entry).
+-- These start with _L followed by a lowercase letter (e.g. _Lblock_info).
+isNCGInternal :: Text -> Bool
+isNCGInternal lbl = case T.unpack lbl of
+  '_':'L':c:_ -> c >= 'a' && c <= 'z'
+  _           -> False
+
 -- | Check if a label is a function entry (not a local label).
 -- Function labels start with _ or don't have LBB/Lloh/Lc prefixes.
 isFunctionLabel :: Text -> Bool
@@ -177,6 +187,7 @@ isFunctionLabel lbl
   | T.isPrefixOf "Lc" lbl   = False  -- NCG local label (GHC)
   | T.isPrefixOf "Ls" lbl   = False  -- NCG local label (GHC)
   | T.isPrefixOf "Lu" lbl   = False  -- NCG local label (GHC)
+  | isNCGInternal lbl       = False  -- NCG internal label (GHC)
   | otherwise               = True   -- Likely a function
 
 -- | Get all function entry labels in the CFG.
@@ -224,3 +235,43 @@ buildCallGraph cfg = Map.fromList
         indices = functionBlocks cfg func
         callees = concatMap (callTargets . (blocks !!)) indices
   ]
+
+-- | Build map of function labels to their block index ranges.
+-- Single O(N) pass over blocks, detecting function boundaries.
+buildFunctionBlocksMap :: CFG -> Map Text [Int]
+buildFunctionBlocksMap cfg = finalize $ foldl step (Nothing, Map.empty) indexed
+  where
+    blocks = cfgBlocks cfg
+    nBlocks = length blocks
+    indexed = zip [0..] blocks
+
+    step (mCur, acc) (idx, bb) =
+      case bbLabel bb of
+        Just lbl | isFunctionLabel lbl ->
+          -- New function starts; close previous at idx
+          let acc' = closeCurrent idx mCur acc
+          in  (Just (lbl, idx), acc')
+        _ ->
+          -- Continue current function
+          (mCur, acc)
+
+    closeCurrent _ Nothing acc = acc
+    closeCurrent endIdx (Just (lbl, start)) acc =
+      Map.insert lbl [start .. endIdx - 1] acc
+
+    finalize (mCur, acc) = closeCurrent nBlocks mCur acc
+
+-- | Build caller map: maps each function to its callers.
+-- Takes precomputed function blocks map to avoid rescanning.
+buildCallerMap :: CFG -> Map Text [Int] -> Map Text [Text]
+buildCallerMap cfg funcBlocksMap = Map.fromListWith (++)
+  [ (callee, [caller])
+  | (caller, callees) <- Map.toList callGraph
+  , callee <- callees
+  ]
+  where
+    blocks = cfgBlocks cfg
+    callGraph = Map.fromList
+      [ (func, concatMap (callTargets . (blocks !!)) idxs)
+      | (func, idxs) <- Map.toList funcBlocksMap
+      ]
