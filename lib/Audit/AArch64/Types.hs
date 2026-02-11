@@ -377,20 +377,24 @@ instance ToJSON Violation where
     ]
 
 -- | Per-function argument taint policy.
--- Specifies which registers should be seeded as secret or public.
+-- Specifies which registers and STG stack slots should be seeded.
 data ArgPolicy = ArgPolicy
-  { apSecret :: !(Set Reg)  -- ^ Registers to mark as Secret
-  , apPublic :: !(Set Reg)  -- ^ Registers to mark as Public
+  { apSecret    :: !(Set Reg)  -- ^ Registers to mark as Secret
+  , apPublic    :: !(Set Reg)  -- ^ Registers to mark as Public
+  , apStgSecret :: !(Set Int)  -- ^ STG stack offsets (x20-relative) to mark Secret
+  , apStgPublic :: !(Set Int)  -- ^ STG stack offsets (x20-relative) to mark Public
   } deriving (Eq, Show)
 
 -- | Empty argument policy (no overrides).
 emptyArgPolicy :: ArgPolicy
-emptyArgPolicy = ArgPolicy Set.empty Set.empty
+emptyArgPolicy = ArgPolicy Set.empty Set.empty Set.empty Set.empty
 
 instance FromJSON ArgPolicy where
   parseJSON = withObject "ArgPolicy" $ \o -> do
     secretTexts <- o .:? "secret"
     publicTexts <- o .:? "public"
+    stgSecretInts <- o .:? "stg_secret"
+    stgPublicInts <- o .:? "stg_public"
     let parseRegs :: Maybe [Text] -> Either Text (Set Reg)
         parseRegs Nothing = Right Set.empty
         parseRegs (Just ts) =
@@ -399,10 +403,14 @@ instance FromJSON ArgPolicy where
           in  case bad of
                 []    -> Right $ Set.fromList [r | (_, Just r) <- parsed]
                 (b:_) -> Left $ "invalid register: " <> b
+        parseInts :: Maybe [Int] -> Set Int
+        parseInts Nothing = Set.empty
+        parseInts (Just is) = Set.fromList is
     case (parseRegs secretTexts, parseRegs publicTexts) of
       (Left e, _) -> fail (T.unpack e)
       (_, Left e) -> fail (T.unpack e)
       (Right s, Right p) -> pure $ ArgPolicy s p
+        (parseInts stgSecretInts) (parseInts stgPublicInts)
 
 -- | Taint configuration: maps function symbols to argument policies.
 newtype TaintConfig = TaintConfig

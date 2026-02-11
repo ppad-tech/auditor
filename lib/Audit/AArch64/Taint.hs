@@ -160,16 +160,19 @@ initTaintState = TaintState
   , tsHeapSlots    = Map.empty
   }
 
--- | Seed argument registers according to policy.
+-- | Seed argument registers and STG stack slots according to policy.
 -- Secret registers are marked Secret with ProvUnknown.
 -- Public registers are marked Public with ProvPublic.
--- If a register appears in both lists, secret takes precedence.
+-- If a register/slot appears in both lists, secret takes precedence.
 seedArgs :: ArgPolicy -> TaintState -> TaintState
 seedArgs policy st =
   let -- Apply public first, then secret (so secret wins on overlap)
       st1 = Set.foldr markPublic st (apPublic policy)
       st2 = Set.foldr markSecret st1 (apSecret policy)
-  in  st2
+      -- Seed STG stack slots
+      st3 = Set.foldr markStgPublic st2 (apStgPublic policy)
+      st4 = Set.foldr markStgSecret st3 (apStgSecret policy)
+  in  st4
   where
     markPublic r s = s
       { tsRegs = Map.insert r Public (tsRegs s)
@@ -178,6 +181,16 @@ seedArgs policy st =
     markSecret r s = s
       { tsRegs = Map.insert r Secret (tsRegs s)
       , tsProv = Map.insert r ProvUnknown (tsProv s)
+      }
+    markStgPublic off s = s
+      { tsStgStack     = IM.insert off Public (tsStgStack s)
+      , tsStgStackProv = IM.insert off ProvPublic (tsStgStackProv s)
+      , tsStgStackKind = IM.insert off KindScalar (tsStgStackKind s)
+      }
+    markStgSecret off s = s
+      { tsStgStack     = IM.insert off Secret (tsStgStack s)
+      , tsStgStackProv = IM.insert off ProvUnknown (tsStgStackProv s)
+      , tsStgStackKind = IM.insert off KindScalar (tsStgStackKind s)
       }
 
 -- | Get the taint of a register.
