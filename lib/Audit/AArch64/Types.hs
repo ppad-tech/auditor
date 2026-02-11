@@ -16,8 +16,6 @@ module Audit.AArch64.Types (
     Reg(..)
   , regName
   , regFromText
-  , regIndex
-  , regCount
 
     -- * Operands and addressing
   , Shift(..)
@@ -145,64 +143,6 @@ regFromText t = Map.lookup (T.toUpper t) regMap
       , ("Q24", Q24), ("Q25", Q25), ("Q26", Q26), ("Q27", Q27)
       , ("Q28", Q28), ("Q29", Q29), ("Q30", Q30), ("Q31", Q31)
       ]
-
--- | Total number of registers (for array sizing).
-regCount :: Int
-regCount = 161
-
--- | Map a register to its array index.
--- The mapping is:
---   X0-X30:  0-30
---   W0-W30:  31-61
---   SP:      62
---   XZR:     63
---   WZR:     64
---   D0-D31:  65-96
---   S0-S31:  97-128
---   Q0-Q31:  129-160
-regIndex :: Reg -> Int
-regIndex r = case r of
-  X0  -> 0;  X1  -> 1;  X2  -> 2;  X3  -> 3
-  X4  -> 4;  X5  -> 5;  X6  -> 6;  X7  -> 7
-  X8  -> 8;  X9  -> 9;  X10 -> 10; X11 -> 11
-  X12 -> 12; X13 -> 13; X14 -> 14; X15 -> 15
-  X16 -> 16; X17 -> 17; X18 -> 18; X19 -> 19
-  X20 -> 20; X21 -> 21; X22 -> 22; X23 -> 23
-  X24 -> 24; X25 -> 25; X26 -> 26; X27 -> 27
-  X28 -> 28; X29 -> 29; X30 -> 30
-  W0  -> 31; W1  -> 32; W2  -> 33; W3  -> 34
-  W4  -> 35; W5  -> 36; W6  -> 37; W7  -> 38
-  W8  -> 39; W9  -> 40; W10 -> 41; W11 -> 42
-  W12 -> 43; W13 -> 44; W14 -> 45; W15 -> 46
-  W16 -> 47; W17 -> 48; W18 -> 49; W19 -> 50
-  W20 -> 51; W21 -> 52; W22 -> 53; W23 -> 54
-  W24 -> 55; W25 -> 56; W26 -> 57; W27 -> 58
-  W28 -> 59; W29 -> 60; W30 -> 61
-  SP  -> 62; XZR -> 63; WZR -> 64
-  D0  -> 65; D1  -> 66; D2  -> 67; D3  -> 68
-  D4  -> 69; D5  -> 70; D6  -> 71; D7  -> 72
-  D8  -> 73; D9  -> 74; D10 -> 75; D11 -> 76
-  D12 -> 77; D13 -> 78; D14 -> 79; D15 -> 80
-  D16 -> 81; D17 -> 82; D18 -> 83; D19 -> 84
-  D20 -> 85; D21 -> 86; D22 -> 87; D23 -> 88
-  D24 -> 89; D25 -> 90; D26 -> 91; D27 -> 92
-  D28 -> 93; D29 -> 94; D30 -> 95; D31 -> 96
-  S0  -> 97;  S1  -> 98;  S2  -> 99;  S3  -> 100
-  S4  -> 101; S5  -> 102; S6  -> 103; S7  -> 104
-  S8  -> 105; S9  -> 106; S10 -> 107; S11 -> 108
-  S12 -> 109; S13 -> 110; S14 -> 111; S15 -> 112
-  S16 -> 113; S17 -> 114; S18 -> 115; S19 -> 116
-  S20 -> 117; S21 -> 118; S22 -> 119; S23 -> 120
-  S24 -> 121; S25 -> 122; S26 -> 123; S27 -> 124
-  S28 -> 125; S29 -> 126; S30 -> 127; S31 -> 128
-  Q0  -> 129; Q1  -> 130; Q2  -> 131; Q3  -> 132
-  Q4  -> 133; Q5  -> 134; Q6  -> 135; Q7  -> 136
-  Q8  -> 137; Q9  -> 138; Q10 -> 139; Q11 -> 140
-  Q12 -> 141; Q13 -> 142; Q14 -> 143; Q15 -> 144
-  Q16 -> 145; Q17 -> 146; Q18 -> 147; Q19 -> 148
-  Q20 -> 149; Q21 -> 150; Q22 -> 151; Q23 -> 152
-  Q24 -> 153; Q25 -> 154; Q26 -> 155; Q27 -> 156
-  Q28 -> 157; Q29 -> 158; Q30 -> 159; Q31 -> 160
 
 -- | Shift operations for indexed addressing.
 data Shift
@@ -347,23 +287,18 @@ data Line = Line
 instance ToJSON Line
 
 -- | Taint lattice for register publicness.
--- Bottom is the identity element for joins (no information yet).
 data Taint
-  = Bottom   -- ^ No information yet (identity for join)
-  | Public   -- ^ Known to be public (derived from stack/heap pointers)
+  = Public   -- ^ Known to be public (derived from stack/heap pointers)
   | Secret   -- ^ Known or assumed to be secret
-  | Unknown  -- ^ Determined but unknown origin
+  | Unknown  -- ^ Not yet determined
   deriving (Eq, Ord, Show, Generic, NFData)
 
 instance ToJSON Taint
 
 -- | Join operation for taint lattice (least upper bound).
--- Bottom is identity: join Bottom x = x.
 -- For CT safety: Public only if both are Public.
--- Order: Bottom < Public < Unknown < Secret
+-- Order: Public < Unknown < Secret
 joinTaint :: Taint -> Taint -> Taint
-joinTaint Bottom x        = x
-joinTaint x Bottom        = x
 joinTaint Public Public   = Public
 joinTaint Secret _        = Secret
 joinTaint _ Secret        = Secret
@@ -371,20 +306,15 @@ joinTaint _ _             = Unknown  -- Public+Unknown or Unknown+Unknown
 
 -- | Provenance: tracks whether a value derives from known-public sources.
 -- Used to upgrade Unknown taint to Public when provenance can prove safety.
--- ProvBottom is the identity element for joins (no information yet).
 data Provenance
-  = ProvBottom   -- ^ No information yet (identity for join)
-  | ProvPublic   -- ^ Derived from public root or constant
+  = ProvPublic   -- ^ Derived from public root or constant
   | ProvUnknown  -- ^ Unknown origin (e.g., loaded from memory)
   deriving (Eq, Ord, Show, Generic, NFData)
 
 instance ToJSON Provenance
 
--- | Join provenance: ProvBottom is identity.
--- Only ProvPublic if both are ProvPublic.
+-- | Join provenance: only ProvPublic if both are ProvPublic.
 joinProvenance :: Provenance -> Provenance -> Provenance
-joinProvenance ProvBottom x          = x
-joinProvenance x ProvBottom          = x
 joinProvenance ProvPublic ProvPublic = ProvPublic
 joinProvenance _ _                   = ProvUnknown
 

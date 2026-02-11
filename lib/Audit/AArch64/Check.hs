@@ -27,7 +27,6 @@ module Audit.AArch64.Check (
 import Audit.AArch64.CFG (BasicBlock(..), CFG(..), cfgBlockCount, indexBlock,
                           functionLabels, functionBlocks)
 import Audit.AArch64.Taint
-import Audit.AArch64.Types (Taint(..))
 import Audit.AArch64.Types
 import Control.DeepSeq (NFData)
 import qualified Data.IntMap.Strict as IM
@@ -138,32 +137,26 @@ checkAddrMode sym ln instr addr st = case addr of
     []
 
 -- | Check that base register is public.
--- If taint is Unknown/Bottom, check provenance to see if we can upgrade.
+-- If taint is Unknown, check provenance to see if we can upgrade to Public.
 checkBase :: Text -> Int -> Instr -> Reg -> TaintState -> [Violation]
 checkBase sym ln instr base st =
   case getTaint base st of
     Public  -> []
     Secret  -> [Violation sym ln instr (SecretBase base)]
-    Bottom  -> checkProv  -- No information yet, check provenance
-    Unknown -> checkProv
-  where
-    checkProv = case getProvenance base st of
+    Unknown -> case getProvenance base st of
       ProvPublic  -> []  -- Provenance proves public derivation
-      _           -> [Violation sym ln instr (UnknownBase base)]
+      ProvUnknown -> [Violation sym ln instr (UnknownBase base)]
 
 -- | Check that index register is public.
--- If taint is Unknown/Bottom, check provenance to see if we can upgrade.
+-- If taint is Unknown, check provenance to see if we can upgrade to Public.
 checkIndex :: Text -> Int -> Instr -> Reg -> TaintState -> [Violation]
 checkIndex sym ln instr idx st =
   case getTaint idx st of
     Public  -> []
     Secret  -> [Violation sym ln instr (SecretIndex idx)]
-    Bottom  -> checkProv  -- No information yet, check provenance
-    Unknown -> checkProv
-  where
-    checkProv = case getProvenance idx st of
+    Unknown -> case getProvenance idx st of
       ProvPublic  -> []  -- Provenance proves public derivation
-      _           -> [Violation sym ln instr (UnknownIndex idx)]
+      ProvUnknown -> [Violation sym ln instr (UnknownIndex idx)]
 
 -- | Check entire CFG with inter-procedural analysis.
 -- Computes function summaries via fixpoint, then checks each function.
