@@ -35,6 +35,10 @@ module Audit.AArch64.Types (
   , Provenance(..)
   , joinProvenance
 
+    -- * Register kind
+  , RegKind(..)
+  , joinKind
+
     -- * Analysis results
   , Violation(..)
   , ViolationReason(..)
@@ -317,6 +321,23 @@ instance ToJSON Provenance
 joinProvenance :: Provenance -> Provenance -> Provenance
 joinProvenance ProvPublic ProvPublic = ProvPublic
 joinProvenance _ _                   = ProvUnknown
+
+-- | Register kind: distinguishes pointers from scalars.
+-- Used to restrict provenance upgrades to pointer-kind registers only.
+data RegKind
+  = KindPtr     -- ^ Known to be a pointer (from adr/adrp or pointer arithmetic)
+  | KindScalar  -- ^ Known to be a scalar (from loads or arithmetic)
+  | KindUnknown -- ^ Unknown kind
+  deriving (Eq, Ord, Show, Generic, NFData)
+
+instance ToJSON RegKind
+
+-- | Join register kinds: Ptr only if both are Ptr.
+joinKind :: RegKind -> RegKind -> RegKind
+joinKind KindPtr KindPtr = KindPtr
+joinKind KindScalar _    = KindScalar
+joinKind _ KindScalar    = KindScalar
+joinKind _ _             = KindUnknown
 
 -- | Reason for a violation.
 data ViolationReason

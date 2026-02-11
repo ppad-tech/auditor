@@ -523,6 +523,27 @@ provenanceTests = testGroup "Provenance" [
       case audit "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> assertEqual "one violation" 1 (length (arViolations ar))
+
+  , testCase "bad: scalar cannot be laundered via provenance" $ do
+      -- A scalar value added to a public pointer should NOT become a valid
+      -- base register, even though the result has public provenance.
+      -- This is the key case that kind tracking prevents.
+      let src = T.unlines
+            [ "foo:"
+            , "  ldr x8, [x20]"    -- x8 = Unknown, ProvUnknown, KindScalar
+            , "  add x9, x20, x8"  -- x9 = Unknown, ProvPublic, KindScalar
+            , "  ldr x0, [x9]"     -- violation: x9 is scalar, not pointer
+            , "  ret"
+            ]
+      case audit "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> do
+          assertEqual "one violation" 1 (length (arViolations ar))
+          case arViolations ar of
+            [v] -> case vReason v of
+              UnknownBase X9 -> pure ()
+              other -> assertFailure $ "wrong reason: " ++ show other
+            _ -> assertFailure "expected one violation"
   ]
 
 -- Taint config tests

@@ -28,6 +28,11 @@ import Audit.AArch64.CFG (BasicBlock(..), CFG(..), cfgBlockCount, indexBlock,
                           functionLabels, functionBlocks)
 import Audit.AArch64.Taint
 import Audit.AArch64.Types
+  ( Reg(..), Instr(..), Line(..), AddrMode(..)
+  , Taint(..), Provenance(..), RegKind(..)
+  , Violation(..), ViolationReason(..)
+  , TaintConfig(..)
+  )
 import Control.DeepSeq (NFData)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.Map.Strict as Map
@@ -138,25 +143,30 @@ checkAddrMode sym ln instr addr st = case addr of
 
 -- | Check that base register is public.
 -- If taint is Unknown, check provenance to see if we can upgrade to Public.
+-- Provenance upgrade is only allowed for pointer-kind registers to prevent
+-- laundering scalar indices through provenance.
 checkBase :: Text -> Int -> Instr -> Reg -> TaintState -> [Violation]
 checkBase sym ln instr base st =
   case getTaint base st of
     Public  -> []
     Secret  -> [Violation sym ln instr (SecretBase base)]
-    Unknown -> case getProvenance base st of
-      ProvPublic  -> []  -- Provenance proves public derivation
-      ProvUnknown -> [Violation sym ln instr (UnknownBase base)]
+    Unknown ->
+      -- Only upgrade via provenance if register has pointer kind
+      case (getProvenance base st, getKind base st) of
+        (ProvPublic, KindPtr) -> []  -- Pointer provenance proves safety
+        _                     -> [Violation sym ln instr (UnknownBase base)]
 
 -- | Check that index register is public.
 -- If taint is Unknown, check provenance to see if we can upgrade to Public.
+-- Index registers should never be upgraded via provenance since they are
+-- typically scalars, not pointers.
 checkIndex :: Text -> Int -> Instr -> Reg -> TaintState -> [Violation]
 checkIndex sym ln instr idx st =
   case getTaint idx st of
     Public  -> []
     Secret  -> [Violation sym ln instr (SecretIndex idx)]
-    Unknown -> case getProvenance idx st of
-      ProvPublic  -> []  -- Provenance proves public derivation
-      ProvUnknown -> [Violation sym ln instr (UnknownIndex idx)]
+    Unknown -> [Violation sym ln instr (UnknownIndex idx)]
+    -- No provenance upgrade for indices - they are scalar values
 
 -- | Check entire CFG with inter-procedural analysis.
 -- Computes function summaries via fixpoint, then checks each function.
