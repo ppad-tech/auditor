@@ -17,13 +17,15 @@ module Audit.AArch64.CFG (
   , buildCFG
   , blockLabels
   , blockSuccessors
+  , cfgBlockCount
+  , indexBlock
     -- * Function partitioning
   , isFunctionLabel
   , functionBlocks
   , functionLabels
   , callTargets
   , buildCallGraph
-    -- * Cached analysis structures
+    -- * Cached analysis structures (deprecated)
   , buildFunctionBlocksMap
   , buildCallerMap
   ) where
@@ -32,6 +34,8 @@ import Audit.AArch64.Types
 import Control.DeepSeq (NFData)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Primitive.Array (Array)
+import qualified Data.Primitive.Array as A
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -40,38 +44,106 @@ import GHC.Generics (Generic)
 
 -- | A basic block: a sequence of instructions with a single entry point.
 data BasicBlock = BasicBlock
-  { bbLabel  :: !(Maybe Text)  -- ^ Optional label at block start
-  , bbLines  :: ![Line]        -- ^ Instructions in the block
-  , bbSuccs  :: ![Text]        -- ^ Successor block labels
+  { bbLabel         :: !(Maybe Text)  -- ^ Optional label at block start
+  , bbLines         :: ![Line]        -- ^ Instructions in the block
+  , bbSuccs         :: ![Text]        -- ^ Successor block labels
+  , bbLastInstr     :: !(Maybe Instr) -- ^ Last instruction (cached)
+  , bbSuccIdxs      :: ![Int]         -- ^ Successor block indices (cached)
+  , bbHasFallthrough :: !Bool         -- ^ Block falls through to next
   } deriving (Eq, Show, Generic, NFData)
 
 -- | Control flow graph.
 data CFG = CFG
-  { cfgBlocks    :: ![BasicBlock]         -- ^ All basic blocks
+  { cfgBlocks    :: !(Array BasicBlock)   -- ^ All basic blocks (O(1) index)
   , cfgLabelMap  :: !(Map Text Int)       -- ^ Label -> block index
   , cfgEntry     :: !Int                  -- ^ Entry block index
+  , cfgFuncBlocks :: !(Map Text [Int])    -- ^ Function label -> block indices
   } deriving (Eq, Show, Generic, NFData)
 
 -- | Get all labels defined in the CFG.
 blockLabels :: CFG -> Set Text
 blockLabels cfg = Set.fromList
-  [ lbl | bb <- cfgBlocks cfg, Just lbl <- [bbLabel bb] ]
+  [ lbl | bb <- toList (cfgBlocks cfg), Just lbl <- [bbLabel bb] ]
+  where
+    toList arr = [A.indexArray arr i | i <- [0 .. A.sizeofArray arr - 1]]
+
+-- | Get the number of blocks in the CFG.
+cfgBlockCount :: CFG -> Int
+cfgBlockCount cfg = A.sizeofArray (cfgBlocks cfg)
+
+-- | Index into the CFG's block array.
+indexBlock :: CFG -> Int -> BasicBlock
+indexBlock cfg i = A.indexArray (cfgBlocks cfg) i
 
 -- | Build a CFG from parsed assembly lines.
 buildCFG :: [Line] -> CFG
-buildCFG lns = CFG
-  { cfgBlocks   = blocks
-  , cfgLabelMap = labelMap
-  , cfgEntry    = 0
-  }
+buildCFG lns = cfg
   where
     -- Split into basic blocks at labels and control flow instructions
-    blocks = buildBlocks lns
+    rawBlocks = buildBlocks lns
+    nBlocks = length rawBlocks
+
+    -- Build label map first
     labelMap = Map.fromList
       [ (lbl, idx)
-      | (idx, bb) <- zip [0..] blocks
+      | (idx, bb) <- zip [0..] rawBlocks
       , Just lbl <- [bbLabel bb]
       ]
+
+    -- Compute successor indices and fallthrough for each block
+    annotatedBlocks =
+      [ bb { bbSuccIdxs = succIdxs, bbHasFallthrough = fallthrough }
+      | (idx, bb) <- zip [0..] rawBlocks
+      , let jumpTargets = [ i | lbl <- bbSuccs bb
+                              , Just i <- [Map.lookup lbl labelMap] ]
+            fallthrough = hasFallthroughInstr (bbLastInstr bb)
+            fallthroughEdge = if fallthrough && idx + 1 < nBlocks
+                              then [idx + 1]
+                              else []
+            succIdxs = jumpTargets ++ fallthroughEdge
+      ]
+
+    -- Build the block array
+    blocks = A.arrayFromList annotatedBlocks
+
+    -- Build function blocks map in a single pass
+    funcBlocksMap = buildFuncBlocksOnce annotatedBlocks
+
+    cfg = CFG
+      { cfgBlocks     = blocks
+      , cfgLabelMap   = labelMap
+      , cfgEntry      = 0
+      , cfgFuncBlocks = funcBlocksMap
+      }
+
+-- | Check if an instruction falls through to the next block.
+hasFallthroughInstr :: Maybe Instr -> Bool
+hasFallthroughInstr Nothing = True
+hasFallthroughInstr (Just instr) = case instr of
+  B _  -> False  -- Unconditional branch
+  Br _ -> False  -- Indirect branch
+  Ret _ -> False -- Return
+  _    -> True   -- Conditional branches, calls fall through
+
+-- | Build function blocks map in a single pass over blocks.
+buildFuncBlocksOnce :: [BasicBlock] -> Map Text [Int]
+buildFuncBlocksOnce bbs = finalize $ foldl step (Nothing, Map.empty) indexed
+  where
+    nBlocks = length bbs
+    indexed = zip [0..] bbs
+
+    step (mCur, acc) (idx, bb) =
+      case bbLabel bb of
+        Just lbl | isFunctionLabel lbl ->
+          let acc' = closeCurrent idx mCur acc
+          in  (Just (lbl, idx), acc')
+        _ -> (mCur, acc)
+
+    closeCurrent _ Nothing acc = acc
+    closeCurrent endIdx (Just (lbl, start)) acc =
+      Map.insert lbl [start .. endIdx - 1] acc
+
+    finalize (mCur, acc) = closeCurrent nBlocks mCur acc
 
 -- | Build basic blocks from lines.
 buildBlocks :: [Line] -> [BasicBlock]
@@ -98,11 +170,16 @@ buildBlocks lns = go [] Nothing lns
         -- Regular instruction
         _ -> go (l:acc) mLabel ls
 
-    finishBlock mLabel lns' = BasicBlock
-      { bbLabel = mLabel
-      , bbLines = lns'
-      , bbSuccs = successorLabels (lastInstr lns')
-      }
+    finishBlock mLabel lns' =
+      let lastI = lastInstr lns'
+      in  BasicBlock
+            { bbLabel         = mLabel
+            , bbLines         = lns'
+            , bbSuccs         = successorLabels lastI
+            , bbLastInstr     = lastI
+            , bbSuccIdxs      = []   -- Filled in by buildCFG
+            , bbHasFallthrough = True -- Filled in by buildCFG
+            }
 
     lastInstr [] = Nothing
     lastInstr xs = lineInstr (last xs)
@@ -141,36 +218,11 @@ successorLabels (Just instr) = case instr of
   _              -> []
 
 -- | Get successor block indices for a given block.
--- Includes both jump targets (resolved via label map) and fallthrough edges.
+-- Returns cached successor indices (precomputed during CFG construction).
 blockSuccessors :: CFG -> Int -> [Int]
 blockSuccessors cfg idx
-  | idx < 0 || idx >= length (cfgBlocks cfg) = []
-  | otherwise =
-      let blocks = cfgBlocks cfg
-          bb = blocks !! idx
-          lmap = cfgLabelMap cfg
-          -- Jump targets from labels
-          jumpTargets = [ i | lbl <- bbSuccs bb
-                            , Just i <- [Map.lookup lbl lmap] ]
-          -- Fallthrough if this block doesn't end with unconditional transfer
-          fallthrough = if hasFallthrough bb && idx + 1 < length blocks
-                        then [idx + 1]
-                        else []
-      in  jumpTargets ++ fallthrough
-
--- | Check if a block falls through to the next block.
-hasFallthrough :: BasicBlock -> Bool
-hasFallthrough bb = case lastInstrOf bb of
-  Nothing    -> True   -- No terminator, falls through
-  Just instr -> case instr of
-    B _       -> False -- Unconditional branch
-    Br _      -> False -- Indirect branch
-    Ret _     -> False -- Return
-    _         -> True  -- Conditional branches, calls fall through
-  where
-    lastInstrOf b = case bbLines b of
-      [] -> Nothing
-      ls -> lineInstr (last ls)
+  | idx < 0 || idx >= cfgBlockCount cfg = []
+  | otherwise = bbSuccIdxs (indexBlock cfg idx)
 
 -- | Check if a label is an NCG-internal label (not a function entry).
 -- These start with _L followed by a lowercase letter (e.g. _Lblock_info).
@@ -195,30 +247,15 @@ isFunctionLabel lbl
   | otherwise               = True   -- Likely a function
 
 -- | Get all function entry labels in the CFG.
+-- Returns keys from the cached function blocks map.
 functionLabels :: CFG -> [Text]
-functionLabels cfg =
-  [ lbl | bb <- cfgBlocks cfg
-        , Just lbl <- [bbLabel bb]
-        , isFunctionLabel lbl ]
+functionLabels cfg = Map.keys (cfgFuncBlocks cfg)
 
 -- | Get block indices belonging to a function.
--- A function spans from its entry label to the next function label.
+-- Returns cached block indices (precomputed during CFG construction).
 functionBlocks :: CFG -> Text -> [Int]
 functionBlocks cfg funcLabel =
-  case Map.lookup funcLabel (cfgLabelMap cfg) of
-    Nothing -> []
-    Just startIdx ->
-      let blocks = cfgBlocks cfg
-          n = length blocks
-          isNextFunc i = case bbLabel (blocks !! i) of
-            Nothing  -> False
-            Just lbl -> lbl /= funcLabel && isFunctionLabel lbl
-          endIdx = findEnd (startIdx + 1)
-          findEnd i
-            | i >= n         = n
-            | isNextFunc i   = i
-            | otherwise      = findEnd (i + 1)
-      in  [startIdx .. endIdx - 1]
+  Map.findWithDefault [] funcLabel (cfgFuncBlocks cfg)
 
 -- | Extract call targets from a block's instructions.
 callTargets :: BasicBlock -> [Text]
@@ -231,39 +268,18 @@ callTargets bb =
     getCallTarget _           = []
 
 -- | Build call graph: maps each function to its callees.
+-- Uses cached function blocks map for efficient lookup.
 buildCallGraph :: CFG -> Map Text [Text]
 buildCallGraph cfg = Map.fromList
   [ (func, callees)
-  | func <- functionLabels cfg
-  , let blocks = cfgBlocks cfg
-        indices = functionBlocks cfg func
-        callees = concatMap (callTargets . (blocks !!)) indices
+  | (func, indices) <- Map.toList (cfgFuncBlocks cfg)
+  , let callees = concatMap (callTargets . indexBlock cfg) indices
   ]
 
 -- | Build map of function labels to their block index ranges.
--- Single O(N) pass over blocks, detecting function boundaries.
+-- Deprecated: use cfgFuncBlocks directly; this returns the cached map.
 buildFunctionBlocksMap :: CFG -> Map Text [Int]
-buildFunctionBlocksMap cfg = finalize $ foldl step (Nothing, Map.empty) indexed
-  where
-    blocks = cfgBlocks cfg
-    nBlocks = length blocks
-    indexed = zip [0..] blocks
-
-    step (mCur, acc) (idx, bb) =
-      case bbLabel bb of
-        Just lbl | isFunctionLabel lbl ->
-          -- New function starts; close previous at idx
-          let acc' = closeCurrent idx mCur acc
-          in  (Just (lbl, idx), acc')
-        _ ->
-          -- Continue current function
-          (mCur, acc)
-
-    closeCurrent _ Nothing acc = acc
-    closeCurrent endIdx (Just (lbl, start)) acc =
-      Map.insert lbl [start .. endIdx - 1] acc
-
-    finalize (mCur, acc) = closeCurrent nBlocks mCur acc
+buildFunctionBlocksMap = cfgFuncBlocks
 
 -- | Build caller map: maps each function to its callers.
 -- Takes precomputed function blocks map to avoid rescanning.
@@ -274,8 +290,7 @@ buildCallerMap cfg funcBlocksMap = Map.fromListWith (++)
   , callee <- callees
   ]
   where
-    blocks = cfgBlocks cfg
     callGraph = Map.fromList
-      [ (func, concatMap (callTargets . (blocks !!)) idxs)
+      [ (func, concatMap (callTargets . indexBlock cfg) idxs)
       | (func, idxs) <- Map.toList funcBlocksMap
       ]

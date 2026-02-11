@@ -44,6 +44,7 @@ import Audit.AArch64.CFG
   ( BasicBlock(..), CFG(..)
   , blockSuccessors, functionLabels, functionBlocks
   , buildFunctionBlocksMap, buildCallerMap
+  , cfgBlockCount, indexBlock
   )
 import Audit.AArch64.Types
   ( Reg(..), Instr(..), Line(..), Operand(..), AddrMode(..)
@@ -575,11 +576,10 @@ joinTaintState a b = TaintState
 -- Returns the IN taint state for each block (indexed by block number).
 runDataflow :: CFG -> IntMap TaintState
 runDataflow cfg
-  | null (cfgBlocks cfg) = IM.empty
+  | nBlocks == 0 = IM.empty
   | otherwise = go initWorklist initIn initOut
   where
-    blocks = cfgBlocks cfg
-    nBlocks = length blocks
+    nBlocks = cfgBlockCount cfg
 
     -- Initial states: all blocks start with public roots (GHC invariant)
     initIn = IM.fromList [(i, initTaintState) | i <- [0..nBlocks-1]]
@@ -591,7 +591,7 @@ runDataflow cfg
       | IS.null worklist = inStates
       | otherwise =
           let (idx, worklist') = IS.deleteFindMin worklist
-              bb = blocks !! idx
+              bb = indexBlock cfg idx
               inState = IM.findWithDefault initTaintState idx inStates
               outState = analyzeBlock (bbLines bb) inState
               oldOut = IM.lookup idx outStates
@@ -661,13 +661,12 @@ applySummary (FuncSummary summ) st = st
 -- Returns the OUT state at return points (joined).
 runFunctionDataflow :: CFG -> [Int] -> Map Text FuncSummary -> TaintState
 runFunctionDataflow cfg blockIndices summaries =
-  let blocks = cfgBlocks cfg
-      -- Run dataflow on just these blocks
+  let -- Run dataflow on just these blocks
       inStates = runFunctionBlocks cfg blockIndices summaries
       -- Collect OUT states at return instructions
       returnOuts = [ analyzeBlockWithSummaries bb inState summaries
                    | i <- blockIndices
-                   , let bb = blocks !! i
+                   , let bb = indexBlock cfg i
                          inState = IM.findWithDefault initTaintState i inStates
                    , endsWithRet bb
                    ]
@@ -689,7 +688,6 @@ runFunctionBlocks :: CFG -> [Int] -> Map Text FuncSummary
 runFunctionBlocks _ [] _ = IM.empty
 runFunctionBlocks cfg (entryIdx:rest) summaries = go initWorklist initIn IM.empty
   where
-    blocks = cfgBlocks cfg
     blockSet = IS.fromList (entryIdx:rest)
 
     initIn = IM.singleton entryIdx initTaintState
@@ -699,7 +697,7 @@ runFunctionBlocks cfg (entryIdx:rest) summaries = go initWorklist initIn IM.empt
       | IS.null wl = inStates
       | otherwise =
           let (idx, wl') = IS.deleteFindMin wl
-              bb = blocks !! idx
+              bb = indexBlock cfg idx
               inState = IM.findWithDefault initTaintState idx inStates
               outState = analyzeBlockWithSummaries bb inState summaries
               oldOut = IM.lookup idx outStates
@@ -779,17 +777,16 @@ runInterProc cfg = go initSummaries (Set.fromList funcs)
 -- Entry states are seeded according to function-specific policies.
 runDataflowWithConfig :: TaintConfig -> CFG -> IntMap TaintState
 runDataflowWithConfig tcfg cfg
-  | null (cfgBlocks cfg) = IM.empty
+  | nBlocks == 0 = IM.empty
   | otherwise = go initWorklist initIn IM.empty
   where
-    blocks = cfgBlocks cfg
-    nBlocks = length blocks
+    nBlocks = cfgBlockCount cfg
 
     -- Build a map from block index to entry taint state
     -- Entry blocks of functions get their policy applied
     initIn = IM.fromList
-      [ (i, entryState i bb)
-      | (i, bb) <- zip [0..] blocks
+      [ (i, entryState i (indexBlock cfg i))
+      | i <- [0..nBlocks-1]
       ]
 
     entryState idx bb =
@@ -811,7 +808,7 @@ runDataflowWithConfig tcfg cfg
       | IS.null worklist = inStates
       | otherwise =
           let (idx, worklist') = IS.deleteFindMin worklist
-              bb = blocks !! idx
+              bb = indexBlock cfg idx
               inState = IM.findWithDefault initTaintState idx inStates
               outState = analyzeBlock (bbLines bb) inState
               oldOut = IM.lookup idx outStates
@@ -867,8 +864,7 @@ runInterProcWithConfig tcfg cfg = go initSummaries (Set.fromList funcs)
 runFunctionDataflowWithConfig :: TaintConfig -> CFG -> Text -> [Int]
                               -> Map Text FuncSummary -> TaintState
 runFunctionDataflowWithConfig tcfg cfg funcName blockIndices summaries =
-  let blocks = cfgBlocks cfg
-      -- Seed entry state with function policy
+  let -- Seed entry state with function policy
       baseEntry = initTaintState
       entryState = case Map.lookup funcName (tcPolicies tcfg) of
         Nothing -> baseEntry
@@ -877,7 +873,7 @@ runFunctionDataflowWithConfig tcfg cfg funcName blockIndices summaries =
       returnOuts =
         [ analyzeBlockWithSummaries bb inState summaries
         | i <- blockIndices
-        , let bb = blocks !! i
+        , let bb = indexBlock cfg i
               inState = IM.findWithDefault entryState i inStates
         , endsWithRet bb
         ]
@@ -892,7 +888,6 @@ runFunctionBlocksWithEntry _ [] _ _ = IM.empty
 runFunctionBlocksWithEntry cfg (entryIdx:rest) summaries entryState =
   go initWorklist initIn IM.empty
   where
-    blocks = cfgBlocks cfg
     blockSet = IS.fromList (entryIdx:rest)
 
     initIn = IM.singleton entryIdx entryState
@@ -902,7 +897,7 @@ runFunctionBlocksWithEntry cfg (entryIdx:rest) summaries entryState =
       | IS.null wl = inStates
       | otherwise =
           let (idx, wl') = IS.deleteFindMin wl
-              bb = blocks !! idx
+              bb = indexBlock cfg idx
               inState = IM.findWithDefault entryState idx inStates
               outState = analyzeBlockWithSummaries bb inState summaries
               oldOut = IM.lookup idx outStates

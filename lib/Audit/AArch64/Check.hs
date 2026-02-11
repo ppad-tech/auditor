@@ -24,7 +24,8 @@ module Audit.AArch64.Check (
   , AuditResult(..)
   ) where
 
-import Audit.AArch64.CFG
+import Audit.AArch64.CFG (BasicBlock(..), CFG(..), cfgBlockCount, indexBlock,
+                          functionLabels, functionBlocks)
 import Audit.AArch64.Taint
 import Audit.AArch64.Types
 import Control.DeepSeq (NFData)
@@ -76,11 +77,12 @@ checkBlock sym st0 lns = go mempty st0 lns
 checkCFG :: Text -> CFG -> AuditResult
 checkCFG sym cfg =
   let inStates = runDataflow cfg
-      blocks = cfgBlocks cfg
+      nBlocks = cfgBlockCount cfg
   in  mconcat
         [ fst (checkBlock blockSym inState (bbLines bb))
-        | (idx, bb) <- zip [0..] blocks
-        , let blockSym = maybe sym id (bbLabel bb)
+        | idx <- [0..nBlocks-1]
+        , let bb = indexBlock cfg idx
+              blockSym = maybe sym id (bbLabel bb)
               inState = IM.findWithDefault initTaintState idx inStates
         ]
 
@@ -169,13 +171,12 @@ checkCFGInterProc sym cfg =
   where
     checkFunction c s func summs =
       let blockIdxs = functionBlocks c func
-          bs = cfgBlocks c
           inStatesIM = runFunctionBlocks c blockIdxs summs
           inStatesMap = IM.foldlWithKey' toMap Map.empty inStatesIM
       in  mconcat
             [ fst (checkBlockWithSummary s summs inState (bbLines bb))
             | idx <- blockIdxs
-            , let bb = bs !! idx
+            , let bb = indexBlock c idx
                   inState = Map.findWithDefault initTaintState idx inStatesMap
             ]
     toMap m k v = Map.insert k v m
@@ -201,11 +202,12 @@ checkBlockWithSummary sym summaries st0 lns = go mempty st0 lns
 checkCFGWithConfig :: TaintConfig -> Text -> CFG -> AuditResult
 checkCFGWithConfig tcfg sym cfg =
   let inStates = runDataflowWithConfig tcfg cfg
-      blocks = cfgBlocks cfg
+      nBlocks = cfgBlockCount cfg
   in  mconcat
         [ fst (checkBlock blockSym inState (bbLines bb))
-        | (idx, bb) <- zip [0..] blocks
-        , let blockSym = fromMaybe sym (bbLabel bb)
+        | idx <- [0..nBlocks-1]
+        , let bb = indexBlock cfg idx
+              blockSym = fromMaybe sym (bbLabel bb)
               inState = IM.findWithDefault initTaintState idx inStates
         ]
 
@@ -221,7 +223,6 @@ checkCFGInterProcWithConfig tcfg sym cfg =
   where
     checkFunctionWithConfig c tc s func summs =
       let blockIdxs = functionBlocks c func
-          bs = cfgBlocks c
           -- Seed entry state with function policy
           baseEntry = initTaintState
           entryState = case Map.lookup func (tcPolicies tc) of
@@ -232,7 +233,7 @@ checkCFGInterProcWithConfig tcfg sym cfg =
       in  mconcat
             [ fst (checkBlockWithSummary s summs inState (bbLines bb))
             | idx <- blockIdxs
-            , let bb = bs !! idx
+            , let bb = indexBlock c idx
                   inState = Map.findWithDefault entryState idx inStatesMap
             ]
     toMap m k v = Map.insert k v m
