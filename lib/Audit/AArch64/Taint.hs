@@ -233,27 +233,28 @@ transfer instr st = case instr of
 
   -- Arithmetic: result is join of operand taints/provenances
   -- Clear stack map if SP is modified (offsets become stale)
+  -- For X20 with immediate operand, shift STG stack map instead of clearing
   -- Pointer arithmetic (ptr + imm) preserves pointer kind
   Add dst r1 op ->
     let t = join2 (getTaint r1 st) (operandTaint op st)
         p = provJoin2 (getProvenance r1 st) (operandProv op st)
         k = pointerArithKind r1 op st
-    in  updateWithSpCheckProvKind dst t p k st
+    in  updateWithX20ShiftAdd dst r1 op t p k st
   Sub dst r1 op ->
     let t = join2 (getTaint r1 st) (operandTaint op st)
         p = provJoin2 (getProvenance r1 st) (operandProv op st)
         k = pointerArithKind r1 op st
-    in  updateWithSpCheckProvKind dst t p k st
+    in  updateWithX20ShiftSub dst r1 op t p k st
   Adds dst r1 op ->
     let t = join2 (getTaint r1 st) (operandTaint op st)
         p = provJoin2 (getProvenance r1 st) (operandProv op st)
         k = pointerArithKind r1 op st
-    in  updateWithSpCheckProvKind dst t p k st
+    in  updateWithX20ShiftAdd dst r1 op t p k st
   Subs dst r1 op ->
     let t = join2 (getTaint r1 st) (operandTaint op st)
         p = provJoin2 (getProvenance r1 st) (operandProv op st)
         k = pointerArithKind r1 op st
-    in  updateWithSpCheckProvKind dst t p k st
+    in  updateWithX20ShiftSub dst r1 op t p k st
   Adc dst r1 r2 ->
     let t = join2 (getTaint r1 st) (getTaint r2 st)
         p = provJoin2 (getProvenance r1 st) (getProvenance r2 st)
@@ -520,6 +521,22 @@ clearStgStackMap :: TaintState -> TaintState
 clearStgStackMap st = st
   { tsStgStack = IM.empty, tsStgStackProv = IM.empty, tsStgStackKind = IM.empty }
 
+-- | Shift all STG stack slot offsets by a signed delta.
+-- Used when x20 is adjusted by a constant: after `sub x20, x20, #16`, the old
+-- slot at offset 8 is now at offset 24 relative to the new x20.
+-- For `add x20, x20, #imm`, delta should be `-imm`.
+-- For `sub x20, x20, #imm`, delta should be `+imm`.
+shiftStgStackMap :: Int -> TaintState -> TaintState
+shiftStgStackMap delta st
+  | delta == 0 = st
+  | otherwise = st
+      { tsStgStack     = shiftIM (tsStgStack st)
+      , tsStgStackProv = shiftIM (tsStgStackProv st)
+      , tsStgStackKind = shiftIM (tsStgStackKind st)
+      }
+  where
+    shiftIM im = IM.fromList [(k + delta, v) | (k, v) <- IM.toList im]
+
 -- | Join taint, provenance, and kind into the heap bucket.
 -- Used for non-stack stores to propagate secrets through heap memory.
 joinHeapBucket :: Taint -> Provenance -> RegKind -> TaintState -> TaintState
@@ -559,12 +576,27 @@ setTaintLoadStgStack dst offset st
   where
     isPublicRoot r = r `elem` publicRoots
 
--- | Update register taint, provenance, and kind.
--- Clears hardware stack map if SP, STG stack map if X20.
-updateWithSpCheckProvKind :: Reg -> Taint -> Provenance -> RegKind
-                          -> TaintState -> TaintState
-updateWithSpCheckProvKind dst t p k st
+-- | Update for Add instruction, shifting STG stack map when x20 += imm.
+-- After `add x20, x20, #imm`, old offset O maps to new offset O - imm.
+updateWithX20ShiftAdd :: Reg -> Reg -> Operand -> Taint -> Provenance
+                      -> RegKind -> TaintState -> TaintState
+updateWithX20ShiftAdd dst r1 op t p k st
   | dst == SP  = clearStackMap (setTaintProvKind dst t p k st)
+  | dst == X20, r1 == X20, OpImm imm <- op =
+      let delta = negate (fromInteger imm)
+      in  shiftStgStackMap delta (setTaintProvKind dst t p k st)
+  | dst == X20 = clearStgStackMap (setTaintProvKind dst t p k st)
+  | otherwise  = setTaintProvKind dst t p k st
+
+-- | Update for Sub instruction, shifting STG stack map when x20 -= imm.
+-- After `sub x20, x20, #imm`, old offset O maps to new offset O + imm.
+updateWithX20ShiftSub :: Reg -> Reg -> Operand -> Taint -> Provenance
+                      -> RegKind -> TaintState -> TaintState
+updateWithX20ShiftSub dst r1 op t p k st
+  | dst == SP  = clearStackMap (setTaintProvKind dst t p k st)
+  | dst == X20, r1 == X20, OpImm imm <- op =
+      let delta = fromInteger imm
+      in  shiftStgStackMap delta (setTaintProvKind dst t p k st)
   | dst == X20 = clearStgStackMap (setTaintProvKind dst t p k st)
   | otherwise  = setTaintProvKind dst t p k st
 
@@ -602,20 +634,22 @@ storeToStack src addr st = case addr of
         k = getKind src st
     in  setStgStackTaintProvKind off t p k st
   PreIndex X20 imm ->
-    -- Store at x20+imm, then X20 changes
+    -- Store at x20+imm, then x20 = x20 + imm
     let off = fromInteger imm
         t = getTaint src st
         p = getProvenance src st
         k = getKind src st
+        delta = negate (fromInteger imm)
         st' = setStgStackTaintProvKind off t p k st
-    in  clearStgStackMap st'
-  PostIndex X20 _ ->
-    -- Store at x20, then X20 changes (offset 0)
+    in  shiftStgStackMap delta st'
+  PostIndex X20 imm ->
+    -- Store at x20, then x20 = x20 + imm
     let t = getTaint src st
         p = getProvenance src st
         k = getKind src st
+        delta = negate (fromInteger imm)
         st' = setStgStackTaintProvKind 0 t p k st
-    in  clearStgStackMap st'
+    in  shiftStgStackMap delta st'
   -- Refined heap slot: [base, #imm] where base is a public pointer
   BaseImm base imm
     | isPublicPointer base st ->
@@ -666,20 +700,22 @@ storePairToStack src1 src2 addr st = case addr of
     in  setStgStackTaintProvKind off t1 p1 k1
           (setStgStackTaintProvKind (off + 8) t2 p2 k2 st)
   PreIndex X20 imm ->
-    -- Store at x20+imm and x20+imm+8, then X20 changes
+    -- Store at x20+imm and x20+imm+8, then x20 = x20 + imm
     let off = fromInteger imm
         t1 = getTaint src1 st; p1 = getProvenance src1 st; k1 = getKind src1 st
         t2 = getTaint src2 st; p2 = getProvenance src2 st; k2 = getKind src2 st
+        delta = negate (fromInteger imm)
         st' = setStgStackTaintProvKind off t1 p1 k1
                 (setStgStackTaintProvKind (off + 8) t2 p2 k2 st)
-    in  clearStgStackMap st'
-  PostIndex X20 _ ->
-    -- Store at x20 and x20+8, then X20 changes
+    in  shiftStgStackMap delta st'
+  PostIndex X20 imm ->
+    -- Store at x20 and x20+8, then x20 = x20 + imm
     let t1 = getTaint src1 st; p1 = getProvenance src1 st; k1 = getKind src1 st
         t2 = getTaint src2 st; p2 = getProvenance src2 st; k2 = getKind src2 st
+        delta = negate (fromInteger imm)
         st' = setStgStackTaintProvKind 0 t1 p1 k1
                 (setStgStackTaintProvKind 8 t2 p2 k2 st)
-    in  clearStgStackMap st'
+    in  shiftStgStackMap delta st'
   -- Refined heap slot: [base, #imm] where base is a public pointer
   BaseImm base imm
     | isPublicPointer base st ->
@@ -714,11 +750,13 @@ loadFromStack dst addr st = case addr of
   -- STG stack (X20)
   BaseImm X20 imm -> setTaintLoadStgStack dst (fromInteger imm) st
   PreIndex X20 imm ->
-    -- Load from x20+imm, then x20 changes
-    clearStgStackMap (setTaintLoadStgStack dst (fromInteger imm) st)
+    -- Load from x20+imm, then x20 = x20 + imm
+    let delta = negate (fromInteger imm)
+    in  shiftStgStackMap delta (setTaintLoadStgStack dst (fromInteger imm) st)
   PostIndex X20 imm ->
-    -- Load first, then clear (X20 changes after access)
-    clearStgStackMap (setTaintLoadStgStack dst (fromInteger imm) st)
+    -- Load first, then x20 = x20 + imm
+    let delta = negate (fromInteger imm)
+    in  shiftStgStackMap delta (setTaintLoadStgStack dst (fromInteger imm) st)
   -- Symbol/literal loads
   BaseSymbol _ _ ->
     setTaintProv dst Public ProvPublic st  -- GOT/PLT entry -> address
@@ -755,15 +793,17 @@ loadPairFromStack dst1 dst2 addr st = case addr of
     let off = fromInteger imm
     in  setTaintLoadStgStack dst1 off (setTaintLoadStgStack dst2 (off + 8) st)
   PreIndex X20 imm ->
-    -- Load from x20+imm and x20+imm+8, then x20 changes
+    -- Load from x20+imm and x20+imm+8, then x20 = x20 + imm
     let off = fromInteger imm
+        delta = negate (fromInteger imm)
         st' = setTaintLoadStgStack dst1 off (setTaintLoadStgStack dst2 (off+8) st)
-    in  clearStgStackMap st'
+    in  shiftStgStackMap delta st'
   PostIndex X20 imm ->
-    -- Load first, then clear (X20 changes after access)
+    -- Load first, then x20 = x20 + imm
     let off = fromInteger imm
+        delta = negate (fromInteger imm)
         st' = setTaintLoadStgStack dst1 off (setTaintLoadStgStack dst2 (off+8) st)
-    in  clearStgStackMap st'
+    in  shiftStgStackMap delta st'
   -- Refined heap slot: [base, #imm] where base is a public pointer
   BaseImm base imm
     | isPublicPointer base st ->

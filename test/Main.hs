@@ -914,4 +914,68 @@ taintConfigTests = testGroup "TaintConfig" [
               SecretIndex X8 -> pure ()
               other -> assertFailure $ "wrong reason: " ++ show other
             _ -> assertFailure "expected one violation"
+
+  -- STG stack delta tracking tests (IMPL19)
+  , testCase "stg_secret preserved after sub x20" $ do
+      -- Seed secret at offset 8, then sub x20, x20, #16
+      -- After sub, old offset 8 maps to new offset 24
+      let src = T.unlines
+            [ "_foo:"
+            , "  sub x20, x20, #16"   -- x20 -= 16, shift slots by +16
+            , "  ldr x8, [x20, #24]"  -- Load from new offset 24 (was 8)
+            , "  ldr x9, [x21, x8]"   -- Use as index -> violation
+            , "  ret"
+            ]
+          cfg = TaintConfig $ Map.singleton "_foo"
+                  (ArgPolicy Set.empty Set.empty (Set.singleton 8) Set.empty)
+      case auditWithConfig cfg "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> do
+          assertEqual "one violation" 1 (length (arViolations ar))
+          case arViolations ar of
+            [v] -> case vReason v of
+              SecretIndex X8 -> pure ()
+              other -> assertFailure $ "wrong reason: " ++ show other
+            _ -> assertFailure "expected one violation"
+
+  , testCase "stg_secret preserved after add x20" $ do
+      -- Seed secret at offset 24, then add x20, x20, #16
+      -- After add, old offset 24 maps to new offset 8
+      let src = T.unlines
+            [ "_foo:"
+            , "  add x20, x20, #16"   -- x20 += 16, shift slots by -16
+            , "  ldr x8, [x20, #8]"   -- Load from new offset 8 (was 24)
+            , "  ldr x9, [x21, x8]"   -- Use as index -> violation
+            , "  ret"
+            ]
+          cfg = TaintConfig $ Map.singleton "_foo"
+                  (ArgPolicy Set.empty Set.empty (Set.singleton 24) Set.empty)
+      case auditWithConfig cfg "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> do
+          assertEqual "one violation" 1 (length (arViolations ar))
+          case arViolations ar of
+            [v] -> case vReason v of
+              SecretIndex X8 -> pure ()
+              other -> assertFailure $ "wrong reason: " ++ show other
+            _ -> assertFailure "expected one violation"
+
+  , testCase "stg slot cleared on non-constant x20 update" $ do
+      -- Secret at offset 8, then x20 updated non-constantly
+      -- Should clear slot map, load yields unknown (not secret)
+      -- Note: x20 itself becomes unknown, causing a base violation too
+      let src = T.unlines
+            [ "_foo:"
+            , "  add x20, x20, x1"    -- Non-constant update clears map, x20 unknown
+            , "  ldr x8, [x20, #8]"   -- Unknown base x20 + load yields unknown
+            , "  ldr x9, [x21, x8]"   -- Use as index -> unknown violation
+            , "  ret"
+            ]
+          cfg = TaintConfig $ Map.singleton "_foo"
+                  (ArgPolicy Set.empty Set.empty (Set.singleton 8) Set.empty)
+      case auditWithConfig cfg "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> do
+          -- Two violations: unknown base x20, unknown index x8
+          assertEqual "two violations" 2 (length (arViolations ar))
   ]
