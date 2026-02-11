@@ -17,6 +17,8 @@ module Audit.AArch64.Check (
   , checkBlock
   , checkCFG
   , checkCFGInterProc
+  , checkCFGWithConfig
+  , checkCFGInterProcWithConfig
   , AuditResult(..)
   ) where
 
@@ -26,6 +28,7 @@ import Audit.AArch64.Types
 import qualified Data.IntMap.Strict as IM
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
+import Data.Maybe (fromMaybe)
 
 -- | Result of auditing assembly.
 data AuditResult = AuditResult
@@ -189,3 +192,43 @@ checkBlockWithSummary sym summaries st0 lns = go mempty st0 lns
                 Nothing   -> analyzeLine l st
               _ -> analyzeLine l st
       in  go (acc <> result) st' ls
+
+-- | Check entire CFG with taint config.
+checkCFGWithConfig :: TaintConfig -> Text -> CFG -> AuditResult
+checkCFGWithConfig tcfg sym cfg =
+  let inStates = runDataflowWithConfig tcfg cfg
+      blocks = cfgBlocks cfg
+  in  mconcat
+        [ fst (checkBlock blockSym inState (bbLines bb))
+        | (idx, bb) <- zip [0..] blocks
+        , let blockSym = fromMaybe sym (bbLabel bb)
+              inState = IM.findWithDefault initTaintState idx inStates
+        ]
+
+-- | Check entire CFG with inter-procedural analysis and taint config.
+checkCFGInterProcWithConfig :: TaintConfig -> Text -> CFG -> AuditResult
+checkCFGInterProcWithConfig tcfg sym cfg =
+  let summaries = runInterProcWithConfig tcfg cfg
+      funcs = functionLabels cfg
+  in  mconcat
+        [ checkFunctionWithConfig cfg tcfg sym func summaries
+        | func <- funcs
+        ]
+  where
+    checkFunctionWithConfig c tc s func summs =
+      let blockIdxs = functionBlocks c func
+          bs = cfgBlocks c
+          -- Seed entry state with function policy
+          baseEntry = initTaintState
+          entryState = case Map.lookup func (tcPolicies tc) of
+            Nothing -> baseEntry
+            Just policy -> seedArgs policy baseEntry
+          inStatesIM = runFunctionBlocksWithEntry c blockIdxs summs entryState
+          inStatesMap = IM.foldlWithKey' toMap Map.empty inStatesIM
+      in  mconcat
+            [ fst (checkBlockWithSummary s summs inState (bbLines bb))
+            | idx <- blockIdxs
+            , let bb = bs !! idx
+                  inState = Map.findWithDefault entryState idx inStatesMap
+            ]
+    toMap m k v = Map.insert k v m

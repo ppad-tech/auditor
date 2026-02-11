@@ -33,6 +33,10 @@ module Audit.AArch64 (
   , auditInterProc
   , auditFile
   , auditFileInterProc
+  , auditWithConfig
+  , auditInterProcWithConfig
+  , auditFileWithConfig
+  , auditFileInterProcWithConfig
   , parseFile
 
     -- * Results
@@ -42,6 +46,12 @@ module Audit.AArch64 (
   , Reg
   , regName
 
+    -- * Taint configuration
+  , TaintConfig(..)
+  , ArgPolicy(..)
+  , emptyArgPolicy
+  , loadTaintConfig
+
     -- * Re-exports
   , ParseError
   , showParseError
@@ -50,7 +60,11 @@ module Audit.AArch64 (
 import Audit.AArch64.CFG
 import Audit.AArch64.Check
 import Audit.AArch64.Parser
-import Audit.AArch64.Types (Reg, Violation(..), ViolationReason(..), regName)
+import Audit.AArch64.Types
+  ( Reg, Violation(..), ViolationReason(..), regName
+  , TaintConfig(..), ArgPolicy(..), emptyArgPolicy
+  )
+import Data.Aeson (eitherDecodeStrict')
 import qualified Data.ByteString as BS
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -100,3 +114,35 @@ parseFile path = do
       case parseAsm src of
         Left err -> pure (Left (T.pack (showParseError err)))
         Right lns -> pure (Right (length lns))
+
+-- | Audit assembly source with taint config.
+auditWithConfig :: TaintConfig -> Text -> Text -> Either ParseError AuditResult
+auditWithConfig tcfg name src = do
+  lns <- parseAsm src
+  let cfg = buildCFG lns
+  pure (checkCFGWithConfig tcfg name cfg)
+
+-- | Audit with inter-procedural analysis and taint config.
+auditInterProcWithConfig :: TaintConfig -> Text -> Text
+                         -> Either ParseError AuditResult
+auditInterProcWithConfig tcfg name src = do
+  lns <- parseAsm src
+  let cfg = buildCFG lns
+  pure (checkCFGInterProcWithConfig tcfg name cfg)
+
+-- | Audit an assembly file with taint config.
+auditFileWithConfig :: TaintConfig -> FilePath -> IO (Either Text AuditResult)
+auditFileWithConfig tcfg = auditFileWith (auditWithConfig tcfg)
+
+-- | Audit an assembly file with inter-procedural analysis and taint config.
+auditFileInterProcWithConfig :: TaintConfig -> FilePath
+                             -> IO (Either Text AuditResult)
+auditFileInterProcWithConfig tcfg = auditFileWith (auditInterProcWithConfig tcfg)
+
+-- | Load a taint config from a JSON file.
+loadTaintConfig :: FilePath -> IO (Either Text TaintConfig)
+loadTaintConfig path = do
+  bs <- BS.readFile path
+  case eitherDecodeStrict' bs of
+    Left err -> pure (Left (T.pack err))
+    Right cfg -> pure (Right cfg)

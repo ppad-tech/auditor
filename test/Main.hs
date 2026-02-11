@@ -6,6 +6,10 @@ import Audit.AArch64
 import Audit.AArch64.Parser
 import Audit.AArch64.Taint
 import Audit.AArch64.Types
+import Data.Aeson (eitherDecodeStrict')
+import qualified Data.ByteString.Char8 as B8
+import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import qualified Data.Text as T
 import Test.Tasty
 import Test.Tasty.HUnit
@@ -17,6 +21,7 @@ main = defaultMain $ testGroup "ppad-auditor" [
   , auditTests
   , interprocTests
   , provenanceTests
+  , taintConfigTests
   ]
 
 -- Parser tests
@@ -461,4 +466,85 @@ provenanceTests = testGroup "Provenance" [
       case audit "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> assertEqual "one violation" 1 (length (arViolations ar))
+  ]
+
+-- Taint config tests
+
+taintConfigTests :: TestTree
+taintConfigTests = testGroup "TaintConfig" [
+    testCase "parse valid config" $ do
+      let json = B8.pack "{\"foo\": {\"secret\": [\"X0\"], \"public\": [\"X1\"]}}"
+      case eitherDecodeStrict' json :: Either String TaintConfig of
+        Left e -> assertFailure $ "parse failed: " ++ e
+        Right cfg -> do
+          let policy = Map.lookup "foo" (tcPolicies cfg)
+          case policy of
+            Nothing -> assertFailure "missing policy for 'foo'"
+            Just p -> do
+              assertEqual "secret regs" (Set.singleton X0) (apSecret p)
+              assertEqual "public regs" (Set.singleton X1) (apPublic p)
+
+  , testCase "parse invalid register" $ do
+      let json = B8.pack "{\"foo\": {\"secret\": [\"INVALID\"]}}"
+      case eitherDecodeStrict' json :: Either String TaintConfig of
+        Left _ -> pure ()  -- Expected to fail
+        Right _ -> assertFailure "should have failed on invalid register"
+
+  , testCase "seedArgs marks secret" $ do
+      let policy = ArgPolicy (Set.singleton X0) Set.empty
+          st = seedArgs policy initTaintState
+      assertEqual "X0 is secret" Secret (getTaint X0 st)
+
+  , testCase "seedArgs marks public" $ do
+      let policy = ArgPolicy Set.empty (Set.singleton X0)
+          st = seedArgs policy initTaintState
+      assertEqual "X0 is public" Public (getTaint X0 st)
+
+  , testCase "secret takes precedence over public" $ do
+      let policy = ArgPolicy (Set.singleton X0) (Set.singleton X0)
+          st = seedArgs policy initTaintState
+      assertEqual "X0 is secret" Secret (getTaint X0 st)
+
+  , testCase "secret arg causes violation on indexed access" $ do
+      let src = T.unlines
+            [ "_mul_wnaf:"
+            , "  ldr x8, [x20, x0]"  -- x0 as index
+            , "  ret"
+            ]
+          cfg = TaintConfig $ Map.singleton "_mul_wnaf"
+                  (ArgPolicy (Set.singleton X0) Set.empty)
+      case auditWithConfig cfg "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> do
+          assertEqual "one violation" 1 (length (arViolations ar))
+          case arViolations ar of
+            [v] -> case vReason v of
+              SecretIndex X0 -> pure ()
+              other -> assertFailure $ "wrong reason: " ++ show other
+            _ -> assertFailure "expected one violation"
+
+  , testCase "public arg allows indexed access" $ do
+      let src = T.unlines
+            [ "_foo:"
+            , "  ldr x8, [x20, x0]"  -- x0 as index
+            , "  ret"
+            ]
+          cfg = TaintConfig $ Map.singleton "_foo"
+                  (ArgPolicy Set.empty (Set.singleton X0))
+      case auditWithConfig cfg "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
+
+  , testCase "interproc with config" $ do
+      let src = T.unlines
+            [ "_mul_wnaf:"
+            , "  ldr x8, [x20, x0]"  -- x0 as secret index -> violation
+            , "  ret"
+            ]
+          cfg = TaintConfig $ Map.singleton "_mul_wnaf"
+                  (ArgPolicy (Set.singleton X0) Set.empty)
+      case auditInterProcWithConfig cfg "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> do
+          assertEqual "one violation" 1 (length (arViolations ar))
   ]

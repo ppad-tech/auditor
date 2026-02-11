@@ -2,10 +2,16 @@
 
 module Main where
 
-import Audit.AArch64 (AuditResult(..), Violation(..), ViolationReason(..),
-                      auditFile, auditFileInterProc, parseFile, regName)
+import Audit.AArch64
+  ( AuditResult(..), Violation(..), ViolationReason(..)
+  , TaintConfig(..)
+  , auditFile, auditFileInterProc
+  , auditFileWithConfig, auditFileInterProcWithConfig
+  , parseFile, regName, loadTaintConfig
+  )
 import Data.Aeson (encode)
 import qualified Data.ByteString.Lazy.Char8 as BL
+import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
@@ -13,11 +19,12 @@ import Options.Applicative
 import System.Exit (exitFailure, exitSuccess)
 
 data Options = Options
-  { optInput     :: !FilePath
-  , optJson      :: !Bool
-  , optQuiet     :: !Bool
-  , optInterProc :: !Bool
-  , optParseOnly :: !Bool
+  { optInput       :: !FilePath
+  , optJson        :: !Bool
+  , optQuiet       :: !Bool
+  , optInterProc   :: !Bool
+  , optParseOnly   :: !Bool
+  , optTaintConfig :: !(Maybe FilePath)
   } deriving (Eq, Show)
 
 optParser :: Parser Options
@@ -47,6 +54,12 @@ optParser = Options
       ( long "parse"
      <> help "Parse only, no analysis"
       )
+  <*> optional (strOption
+      ( long "taint-config"
+     <> short 't'
+     <> metavar "FILE"
+     <> help "JSON file with per-function taint policies"
+      ))
 
 optInfo :: ParserInfo Options
 optInfo = info (optParser <**> helper)
@@ -69,16 +82,35 @@ main = do
           TIO.putStrLn $ "Parsed " <> T.pack (show n) <> " lines"
           exitSuccess
     else do
-      let auditor = if optInterProc opts then auditFileInterProc else auditFile
-      result <- auditor (optInput opts)
-      case result of
+      -- Load taint config if provided
+      mcfg <- case optTaintConfig opts of
+        Nothing -> pure (Right emptyConfig)
+        Just path -> loadTaintConfig path
+      case mcfg of
         Left err -> do
-          TIO.putStrLn $ "Error: " <> err
+          TIO.putStrLn $ "Error loading taint config: " <> err
           exitFailure
-        Right ar ->
-          if optJson opts
-            then outputJson ar
-            else outputText opts ar
+        Right cfg -> do
+          let auditor = selectAuditor opts cfg
+          result <- auditor (optInput opts)
+          case result of
+            Left err -> do
+              TIO.putStrLn $ "Error: " <> err
+              exitFailure
+            Right ar ->
+              if optJson opts
+                then outputJson ar
+                else outputText opts ar
+  where
+    emptyConfig = TaintConfig Map.empty
+
+    selectAuditor opts cfg
+      | hasConfig && optInterProc opts = auditFileInterProcWithConfig cfg
+      | hasConfig                      = auditFileWithConfig cfg
+      | optInterProc opts              = auditFileInterProc
+      | otherwise                      = auditFile
+      where
+        hasConfig = not (Map.null (tcPolicies cfg))
 
 outputJson :: AuditResult -> IO ()
 outputJson ar = BL.putStrLn (encode (arViolations ar))

@@ -14,6 +14,7 @@ module Audit.AArch64.Types (
     -- * Registers
     Reg(..)
   , regName
+  , regFromText
 
     -- * Operands and addressing
   , Shift(..)
@@ -36,9 +37,18 @@ module Audit.AArch64.Types (
     -- * Analysis results
   , Violation(..)
   , ViolationReason(..)
+
+    -- * Taint configuration
+  , TaintConfig(..)
+  , ArgPolicy(..)
+  , emptyArgPolicy
   ) where
 
-import Data.Aeson (ToJSON(..), (.=), object)
+import Data.Aeson (ToJSON(..), FromJSON(..), (.=), (.:?), object, withObject)
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
+import Data.Set (Set)
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import GHC.Generics (Generic)
@@ -82,6 +92,55 @@ instance ToJSON Reg where
 -- | Canonical lowercase register name.
 regName :: Reg -> Text
 regName r = T.toLower (T.pack (show r))
+
+-- | Parse a register from text (case-insensitive).
+regFromText :: Text -> Maybe Reg
+regFromText t = Map.lookup (T.toUpper t) regMap
+  where
+    regMap :: Map Text Reg
+    regMap = Map.fromList
+      [ ("X0", X0), ("X1", X1), ("X2", X2), ("X3", X3)
+      , ("X4", X4), ("X5", X5), ("X6", X6), ("X7", X7)
+      , ("X8", X8), ("X9", X9), ("X10", X10), ("X11", X11)
+      , ("X12", X12), ("X13", X13), ("X14", X14), ("X15", X15)
+      , ("X16", X16), ("X17", X17), ("X18", X18), ("X19", X19)
+      , ("X20", X20), ("X21", X21), ("X22", X22), ("X23", X23)
+      , ("X24", X24), ("X25", X25), ("X26", X26), ("X27", X27)
+      , ("X28", X28), ("X29", X29), ("X30", X30)
+      , ("W0", W0), ("W1", W1), ("W2", W2), ("W3", W3)
+      , ("W4", W4), ("W5", W5), ("W6", W6), ("W7", W7)
+      , ("W8", W8), ("W9", W9), ("W10", W10), ("W11", W11)
+      , ("W12", W12), ("W13", W13), ("W14", W14), ("W15", W15)
+      , ("W16", W16), ("W17", W17), ("W18", W18), ("W19", W19)
+      , ("W20", W20), ("W21", W21), ("W22", W22), ("W23", W23)
+      , ("W24", W24), ("W25", W25), ("W26", W26), ("W27", W27)
+      , ("W28", W28), ("W29", W29), ("W30", W30)
+      , ("SP", SP), ("XZR", XZR), ("WZR", WZR)
+      , ("D0", D0), ("D1", D1), ("D2", D2), ("D3", D3)
+      , ("D4", D4), ("D5", D5), ("D6", D6), ("D7", D7)
+      , ("D8", D8), ("D9", D9), ("D10", D10), ("D11", D11)
+      , ("D12", D12), ("D13", D13), ("D14", D14), ("D15", D15)
+      , ("D16", D16), ("D17", D17), ("D18", D18), ("D19", D19)
+      , ("D20", D20), ("D21", D21), ("D22", D22), ("D23", D23)
+      , ("D24", D24), ("D25", D25), ("D26", D26), ("D27", D27)
+      , ("D28", D28), ("D29", D29), ("D30", D30), ("D31", D31)
+      , ("S0", S0), ("S1", S1), ("S2", S2), ("S3", S3)
+      , ("S4", S4), ("S5", S5), ("S6", S6), ("S7", S7)
+      , ("S8", S8), ("S9", S9), ("S10", S10), ("S11", S11)
+      , ("S12", S12), ("S13", S13), ("S14", S14), ("S15", S15)
+      , ("S16", S16), ("S17", S17), ("S18", S18), ("S19", S19)
+      , ("S20", S20), ("S21", S21), ("S22", S22), ("S23", S23)
+      , ("S24", S24), ("S25", S25), ("S26", S26), ("S27", S27)
+      , ("S28", S28), ("S29", S29), ("S30", S30), ("S31", S31)
+      , ("Q0", Q0), ("Q1", Q1), ("Q2", Q2), ("Q3", Q3)
+      , ("Q4", Q4), ("Q5", Q5), ("Q6", Q6), ("Q7", Q7)
+      , ("Q8", Q8), ("Q9", Q9), ("Q10", Q10), ("Q11", Q11)
+      , ("Q12", Q12), ("Q13", Q13), ("Q14", Q14), ("Q15", Q15)
+      , ("Q16", Q16), ("Q17", Q17), ("Q18", Q18), ("Q19", Q19)
+      , ("Q20", Q20), ("Q21", Q21), ("Q22", Q22), ("Q23", Q23)
+      , ("Q24", Q24), ("Q25", Q25), ("Q26", Q26), ("Q27", Q27)
+      , ("Q28", Q28), ("Q29", Q29), ("Q30", Q30), ("Q31", Q31)
+      ]
 
 -- | Shift operations for indexed addressing.
 data Shift
@@ -293,3 +352,39 @@ instance ToJSON Violation where
     , "instr"  .= show (vInstr v)
     , "reason" .= vReason v
     ]
+
+-- | Per-function argument taint policy.
+-- Specifies which registers should be seeded as secret or public.
+data ArgPolicy = ArgPolicy
+  { apSecret :: !(Set Reg)  -- ^ Registers to mark as Secret
+  , apPublic :: !(Set Reg)  -- ^ Registers to mark as Public
+  } deriving (Eq, Show)
+
+-- | Empty argument policy (no overrides).
+emptyArgPolicy :: ArgPolicy
+emptyArgPolicy = ArgPolicy Set.empty Set.empty
+
+instance FromJSON ArgPolicy where
+  parseJSON = withObject "ArgPolicy" $ \o -> do
+    secretTexts <- o .:? "secret"
+    publicTexts <- o .:? "public"
+    let parseRegs :: Maybe [Text] -> Either Text (Set Reg)
+        parseRegs Nothing = Right Set.empty
+        parseRegs (Just ts) =
+          let parsed = map (\t -> (t, regFromText t)) ts
+              bad = [t | (t, Nothing) <- parsed]
+          in  case bad of
+                []    -> Right $ Set.fromList [r | (_, Just r) <- parsed]
+                (b:_) -> Left $ "invalid register: " <> b
+    case (parseRegs secretTexts, parseRegs publicTexts) of
+      (Left e, _) -> fail (T.unpack e)
+      (_, Left e) -> fail (T.unpack e)
+      (Right s, Right p) -> pure $ ArgPolicy s p
+
+-- | Taint configuration: maps function symbols to argument policies.
+newtype TaintConfig = TaintConfig
+  { tcPolicies :: Map Text ArgPolicy
+  } deriving (Eq, Show)
+
+instance FromJSON TaintConfig where
+  parseJSON v = TaintConfig <$> parseJSON v

@@ -48,6 +48,7 @@ executable auditor
       aeson
     , base
     , bytestring
+    , containers
     , optparse-applicative >= 0.16 && < 0.19
     , ppad-auditor
     , text
@@ -60,8 +61,10 @@ test-suite auditor-tests
   ghc-options:
     -rtsopts -Wall -O2
   build-depends:
-      base
+      aeson
+    , base
     , bytestring
+    , containers
     , ppad-auditor
     , tasty
     , tasty-hunit

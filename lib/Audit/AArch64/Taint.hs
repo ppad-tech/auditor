@@ -25,6 +25,7 @@ module Audit.AArch64.Taint (
   , publicRoots
   , joinTaintState
   , runDataflow
+  , runDataflowWithConfig
     -- * Function summaries
   , FuncSummary(..)
   , initSummary
@@ -33,10 +34,18 @@ module Audit.AArch64.Taint (
   , runFunctionDataflow
   , runFunctionBlocks
   , runInterProc
+  , runInterProcWithConfig
+  , runFunctionBlocksWithEntry
+    -- * Entry taint seeding
+  , seedArgs
   ) where
 
 import Audit.AArch64.CFG
 import Audit.AArch64.Types
+  ( Reg(..), Instr(..), Line(..), Operand(..), AddrMode(..)
+  , Taint(..), joinTaint, Provenance(..), joinProvenance
+  , TaintConfig(..), ArgPolicy(..)
+  )
 import Data.IntMap.Strict (IntMap)
 import qualified Data.IntMap.Strict as IM
 import Data.IntSet (IntSet)
@@ -101,6 +110,26 @@ initTaintState = TaintState
   , tsProv      = Map.fromList [(r, ProvPublic) | r <- publicRoots]
   , tsStackProv = IM.empty
   }
+
+-- | Seed argument registers according to policy.
+-- Secret registers are marked Secret with ProvUnknown.
+-- Public registers are marked Public with ProvPublic.
+-- If a register appears in both lists, secret takes precedence.
+seedArgs :: ArgPolicy -> TaintState -> TaintState
+seedArgs policy st =
+  let -- Apply public first, then secret (so secret wins on overlap)
+      st1 = Set.foldr markPublic st (apPublic policy)
+      st2 = Set.foldr markSecret st1 (apSecret policy)
+  in  st2
+  where
+    markPublic r s = s
+      { tsRegs = Map.insert r Public (tsRegs s)
+      , tsProv = Map.insert r ProvPublic (tsProv s)
+      }
+    markSecret r s = s
+      { tsRegs = Map.insert r Secret (tsRegs s)
+      , tsProv = Map.insert r ProvUnknown (tsProv s)
+      }
 
 -- | Get the taint of a register.
 getTaint :: Reg -> TaintState -> Taint
@@ -739,3 +768,145 @@ findCallers cfg target =
   where
     callGraph = buildCallGraph cfg
     callees f = Map.findWithDefault [] f callGraph
+
+-- ---------------------------------------------------------------------
+-- Config-aware dataflow analysis
+
+-- | Run forward dataflow with taint config.
+-- Entry states are seeded according to function-specific policies.
+runDataflowWithConfig :: TaintConfig -> CFG -> IntMap TaintState
+runDataflowWithConfig tcfg cfg
+  | null (cfgBlocks cfg) = IM.empty
+  | otherwise = go initWorklist initIn IM.empty
+  where
+    blocks = cfgBlocks cfg
+    nBlocks = length blocks
+
+    -- Build a map from block index to entry taint state
+    -- Entry blocks of functions get their policy applied
+    initIn = IM.fromList
+      [ (i, entryState i bb)
+      | (i, bb) <- zip [0..] blocks
+      ]
+
+    entryState idx bb =
+      let base = initTaintState
+      in  case bbLabel bb of
+            Nothing -> base
+            Just lbl ->
+              -- Check if this block is a function entry
+              case functionBlocks cfg lbl of
+                (entry:_) | entry == idx ->
+                  case Map.lookup lbl (tcPolicies tcfg) of
+                    Nothing -> base
+                    Just policy -> seedArgs policy base
+                _ -> base
+
+    initWorklist = IS.fromList [0..nBlocks-1]
+
+    go worklist inStates outStates
+      | IS.null worklist = inStates
+      | otherwise =
+          let (idx, worklist') = IS.deleteFindMin worklist
+              bb = blocks !! idx
+              inState = IM.findWithDefault initTaintState idx inStates
+              outState = analyzeBlock (bbLines bb) inState
+              oldOut = IM.lookup idx outStates
+              changed = oldOut /= Just outState
+              outStates' = IM.insert idx outState outStates
+              succs = blockSuccessors cfg idx
+              (worklist'', inStates') = if changed
+                then propagate succs outState worklist' inStates
+                else (worklist', inStates)
+          in  go worklist'' inStates' outStates'
+
+    propagate [] _ wl ins = (wl, ins)
+    propagate (s:ss) out wl ins =
+      let oldIn = IM.findWithDefault emptyTaintState s ins
+          newIn = joinTaintState oldIn out
+          ins' = IM.insert s newIn ins
+          wl' = if oldIn /= newIn then IS.insert s wl else wl
+      in  propagate ss out wl' ins'
+
+-- | Run inter-procedural analysis with taint config.
+runInterProcWithConfig :: TaintConfig -> CFG -> Map Text FuncSummary
+runInterProcWithConfig tcfg cfg = go initSummaries (Set.fromList funcs)
+  where
+    funcs = functionLabels cfg
+    initSummaries = Map.fromList [(f, initSummary) | f <- funcs]
+
+    go summaries worklist
+      | Set.null worklist = summaries
+      | otherwise =
+          let (func, worklist') = Set.deleteFindMin worklist
+              blockIdxs = functionBlocks cfg func
+              outState = runFunctionDataflowWithConfig tcfg cfg func
+                           blockIdxs summaries
+              newSumm = FuncSummary outState
+              oldSumm = Map.findWithDefault initSummary func summaries
+              changed = newSumm /= oldSumm
+              summaries' = Map.insert func newSumm summaries
+              callers = findCallers cfg func
+              worklist'' = if changed
+                           then foldr Set.insert worklist' callers
+                           else worklist'
+          in  go summaries' worklist''
+
+-- | Run function dataflow with config-based entry seeding.
+runFunctionDataflowWithConfig :: TaintConfig -> CFG -> Text -> [Int]
+                              -> Map Text FuncSummary -> TaintState
+runFunctionDataflowWithConfig tcfg cfg funcName blockIndices summaries =
+  let blocks = cfgBlocks cfg
+      -- Seed entry state with function policy
+      baseEntry = initTaintState
+      entryState = case Map.lookup funcName (tcPolicies tcfg) of
+        Nothing -> baseEntry
+        Just policy -> seedArgs policy baseEntry
+      inStates = runFunctionBlocksWithEntry cfg blockIndices summaries entryState
+      returnOuts =
+        [ analyzeBlockWithSummaries bb inState summaries
+        | i <- blockIndices
+        , let bb = blocks !! i
+              inState = IM.findWithDefault entryState i inStates
+        , endsWithRet bb
+        ]
+  in  case returnOuts of
+        []     -> initTaintState
+        (o:os) -> foldl joinTaintState o os
+
+-- | Run function blocks with a custom entry state.
+runFunctionBlocksWithEntry :: CFG -> [Int] -> Map Text FuncSummary
+                           -> TaintState -> IntMap TaintState
+runFunctionBlocksWithEntry _ [] _ _ = IM.empty
+runFunctionBlocksWithEntry cfg (entryIdx:rest) summaries entryState =
+  go initWorklist initIn IM.empty
+  where
+    blocks = cfgBlocks cfg
+    blockSet = IS.fromList (entryIdx:rest)
+
+    initIn = IM.singleton entryIdx entryState
+    initWorklist = IS.singleton entryIdx
+
+    go wl inStates outStates
+      | IS.null wl = inStates
+      | otherwise =
+          let (idx, wl') = IS.deleteFindMin wl
+              bb = blocks !! idx
+              inState = IM.findWithDefault entryState idx inStates
+              outState = analyzeBlockWithSummaries bb inState summaries
+              oldOut = IM.lookup idx outStates
+              changed = oldOut /= Just outState
+              outStates' = IM.insert idx outState outStates
+              succs = filter (`IS.member` blockSet) (blockSuccessors cfg idx)
+              (wl'', inStates') = if changed
+                then propagate succs outState wl' inStates
+                else (wl', inStates)
+          in  go wl'' inStates' outStates'
+
+    propagate [] _ wl ins = (wl, ins)
+    propagate (s:ss) out wl ins =
+      let oldIn = IM.findWithDefault entryState s ins
+          newIn = joinTaintState oldIn out
+          ins' = IM.insert s newIn ins
+          wl' = if oldIn /= newIn then IS.insert s wl else wl
+      in  propagate ss out wl' ins'
