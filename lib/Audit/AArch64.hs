@@ -39,6 +39,12 @@ module Audit.AArch64 (
   , auditFileInterProcWithConfig
   , parseFile
 
+    -- * NCT scanner
+  , scanNct
+  , scanNctFile
+  , NctReason(..)
+  , NctFinding(..)
+
     -- * Results
   , AuditResult(..)
   , Violation(..)
@@ -59,6 +65,7 @@ module Audit.AArch64 (
 
 import Audit.AArch64.CFG
 import Audit.AArch64.Check
+import Audit.AArch64.NCT (NctReason(..), NctFinding(..), scanNct)
 import Audit.AArch64.Parser
 import Audit.AArch64.Types
   ( Reg, Violation(..), ViolationReason(..), regName
@@ -66,6 +73,7 @@ import Audit.AArch64.Types
   )
 import Data.Aeson (eitherDecodeStrict')
 import qualified Data.ByteString as BS
+import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Text.Encoding (decodeUtf8')
@@ -146,3 +154,14 @@ loadTaintConfig path = do
   case eitherDecodeStrict' bs of
     Left err -> pure (Left (T.pack err))
     Right cfg -> pure (Right cfg)
+
+-- | Scan an assembly file for non-constant-time instructions.
+scanNctFile :: FilePath -> IO (Either Text (Map.Map Text [NctFinding]))
+scanNctFile path = do
+  bs <- BS.readFile path
+  case decodeUtf8' bs of
+    Left err -> pure (Left (T.pack (show err)))
+    Right src ->
+      case parseAsm src of
+        Left err -> pure (Left (T.pack (showParseError err)))
+        Right lns -> pure (Right (scanNct lns))

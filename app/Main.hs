@@ -5,10 +5,13 @@ module Main where
 import Audit.AArch64
   ( AuditResult(..), Violation(..), ViolationReason(..)
   , TaintConfig(..)
+  , NctReason(..), NctFinding(..)
   , auditFile, auditFileInterProc
   , auditFileWithConfig, auditFileInterProcWithConfig
   , parseFile, regName, loadTaintConfig
+  , scanNctFile
   )
+import Audit.AArch64.Types (Instr)
 import Data.Aeson (encode)
 import qualified Data.ByteString.Lazy.Char8 as BL
 import qualified Data.Map.Strict as Map
@@ -26,6 +29,8 @@ data Options = Options
   , optParseOnly      :: !Bool
   , optTaintConfig    :: !(Maybe FilePath)
   , optDisplayUnknown :: !Bool
+  , optScanNct        :: !Bool
+  , optNctDetail      :: !Bool
   } deriving (Eq, Show)
 
 optParser :: Parser Options
@@ -66,6 +71,14 @@ optParser = Options
      <> short 'u'
      <> help "Display unknown violations (only secret shown by default)"
       )
+  <*> switch
+      ( long "scan-nct"
+     <> help "Scan for non-constant-time instructions (no taint analysis)"
+      )
+  <*> switch
+      ( long "nct-detail"
+     <> help "Show per-instruction details in NCT scan mode"
+      )
 
 optInfo :: ParserInfo Options
 optInfo = info (optParser <**> helper)
@@ -87,6 +100,15 @@ main = do
         Right n -> do
           TIO.putStrLn $ "Parsed " <> T.pack (show n) <> " lines"
           exitSuccess
+    else if optScanNct opts
+    then do
+      result <- scanNctFile (optInput opts)
+      case result of
+        Left err -> do
+          TIO.putStrLn $ "Error: " <> err
+          exitFailure
+        Right findings ->
+          outputNct opts findings
     else do
       -- Load taint config if provided
       mcfg <- case optTaintConfig opts of
@@ -143,6 +165,48 @@ outputText opts ar = do
   if null vs
     then exitSuccess
     else exitFailure
+
+-- | Output NCT scan results.
+outputNct :: Options -> Map.Map Text [NctFinding] -> IO ()
+outputNct opts findings = do
+  let syms = Map.toList findings
+      total = sum (map (length . snd) syms)
+  if optNctDetail opts
+    then mapM_ printNctDetail syms
+    else mapM_ printNctSummary syms
+  if optQuiet opts
+    then pure ()
+    else do
+      TIO.putStrLn ""
+      TIO.putStrLn $ "Functions scanned: " <> T.pack (show (length syms))
+      TIO.putStrLn $ "NCT findings:      " <> T.pack (show total)
+  if total == 0
+    then exitSuccess
+    else exitFailure
+
+printNctSummary :: (Text, [NctFinding]) -> IO ()
+printNctSummary (sym, fs) =
+  TIO.putStrLn $ sym <> ": " <> T.pack (show (length fs))
+
+printNctDetail :: (Text, [NctFinding]) -> IO ()
+printNctDetail (sym, fs) = mapM_ (printFinding sym) fs
+
+printFinding :: Text -> NctFinding -> IO ()
+printFinding sym f = TIO.putStrLn $
+  sym <> ":" <> T.pack (show (nctLine f)) <> ": "
+    <> nctReasonText (nctReason f) <> ": " <> instrText (nctInstr f)
+
+nctReasonText :: NctReason -> Text
+nctReasonText r = case r of
+  CondBranch     -> "cond-branch"
+  IndirectBranch -> "indirect-branch"
+  Div            -> "div"
+  MulOp          -> "mul"
+  VarShift       -> "var-shift"
+  RegIndexAddr   -> "reg-index"
+
+instrText :: Instr -> Text
+instrText instr = T.pack (show instr)
 
 -- | Filter violations based on options.
 -- By default, only secret violations are shown.

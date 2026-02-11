@@ -30,6 +30,7 @@ library
       Audit.AArch64.CFG
       Audit.AArch64.Taint
       Audit.AArch64.Check
+      Audit.AArch64.NCT
   build-depends:
       base >= 4.9 && < 5
     , bytestring >= 0.9 && < 0.13

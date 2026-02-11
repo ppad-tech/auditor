@@ -22,6 +22,7 @@ main = defaultMain $ testGroup "ppad-auditor" [
   , interprocTests
   , provenanceTests
   , taintConfigTests
+  , nctTests
   ]
 
 -- Parser tests
@@ -1076,4 +1077,223 @@ taintConfigTests = testGroup "TaintConfig" [
         Right ar -> do
           -- Two violations: unknown base x20, unknown index x8
           assertEqual "two violations" 2 (length (arViolations ar))
+  ]
+
+-- NCT scanner tests
+
+nctTests :: TestTree
+nctTests = testGroup "NCT" [
+    testCase "cond branch: bcond" $ do
+      let src = T.unlines
+            [ "_foo:"
+            , "  cmp x0, x1"
+            , "  b.eq target"
+            , "target:"
+            , "  ret"
+            ]
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> do
+          let m = scanNct lns
+          case Map.lookup "_foo" m of
+            Nothing -> assertFailure "no findings for _foo"
+            Just fs -> do
+              assertEqual "one finding" 1 (length fs)
+              case fs of
+                [f] -> assertEqual "reason" CondBranch (nctReason f)
+                _ -> assertFailure "expected one finding"
+
+  , testCase "cond branch: cbz" $ do
+      let src = "foo:\n  cbz x0, target\ntarget:\n  ret\n"
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> do
+          let m = scanNct lns
+          case Map.lookup "foo" m of
+            Nothing -> assertFailure "no findings"
+            Just fs -> case fs of
+              [f] -> assertEqual "reason" CondBranch (nctReason f)
+              _ -> assertFailure $ "expected 1 finding, got " ++ show (length fs)
+
+  , testCase "cond branch: tbz" $ do
+      let src = "foo:\n  tbz x0, #5, target\ntarget:\n  ret\n"
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> do
+          let m = scanNct lns
+          case Map.lookup "foo" m of
+            Nothing -> assertFailure "no findings"
+            Just fs -> case fs of
+              [f] -> assertEqual "reason" CondBranch (nctReason f)
+              _ -> assertFailure $ "expected 1 finding"
+
+  , testCase "indirect branch: br" $ do
+      let src = "foo:\n  br x8\n"
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> do
+          let m = scanNct lns
+          case Map.lookup "foo" m of
+            Nothing -> assertFailure "no findings"
+            Just fs -> case fs of
+              [f] -> assertEqual "reason" IndirectBranch (nctReason f)
+              _ -> assertFailure "expected 1 finding"
+
+  , testCase "indirect branch: blr" $ do
+      let src = "foo:\n  blr x8\n"
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> do
+          let m = scanNct lns
+          case Map.lookup "foo" m of
+            Nothing -> assertFailure "no findings"
+            Just fs -> case fs of
+              [f] -> assertEqual "reason" IndirectBranch (nctReason f)
+              _ -> assertFailure "expected 1 finding"
+
+  , testCase "div: udiv" $ do
+      let src = "foo:\n  udiv x0, x1, x2\n"
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> do
+          let m = scanNct lns
+          case Map.lookup "foo" m of
+            Nothing -> assertFailure "no findings"
+            Just fs -> case fs of
+              [f] -> assertEqual "reason" Div (nctReason f)
+              _ -> assertFailure "expected 1 finding"
+
+  , testCase "div: sdiv" $ do
+      let src = "foo:\n  sdiv x0, x1, x2\n"
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> do
+          let m = scanNct lns
+          case Map.lookup "foo" m of
+            Nothing -> assertFailure "no findings"
+            Just fs -> case fs of
+              [f] -> assertEqual "reason" Div (nctReason f)
+              _ -> assertFailure "expected 1 finding"
+
+  , testCase "mul: mul" $ do
+      let src = "foo:\n  mul x0, x1, x2\n"
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> do
+          let m = scanNct lns
+          case Map.lookup "foo" m of
+            Nothing -> assertFailure "no findings"
+            Just fs -> case fs of
+              [f] -> assertEqual "reason" MulOp (nctReason f)
+              _ -> assertFailure "expected 1 finding"
+
+  , testCase "mul: madd" $ do
+      let src = "foo:\n  madd x0, x1, x2, x3\n"
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> do
+          let m = scanNct lns
+          case Map.lookup "foo" m of
+            Nothing -> assertFailure "no findings"
+            Just fs -> case fs of
+              [f] -> assertEqual "reason" MulOp (nctReason f)
+              _ -> assertFailure "expected 1 finding"
+
+  , testCase "mul: umulh" $ do
+      let src = "foo:\n  umulh x0, x1, x2\n"
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> do
+          let m = scanNct lns
+          case Map.lookup "foo" m of
+            Nothing -> assertFailure "no findings"
+            Just fs -> case fs of
+              [f] -> assertEqual "reason" MulOp (nctReason f)
+              _ -> assertFailure "expected 1 finding"
+
+  , testCase "var-shift: lsl with reg" $ do
+      let src = "foo:\n  lsl x0, x1, x2\n"
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> do
+          let m = scanNct lns
+          case Map.lookup "foo" m of
+            Nothing -> assertFailure "no findings"
+            Just fs -> case fs of
+              [f] -> assertEqual "reason" VarShift (nctReason f)
+              _ -> assertFailure "expected 1 finding"
+
+  , testCase "var-shift: lsr with reg" $ do
+      let src = "foo:\n  lsr x0, x1, x2\n"
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> do
+          let m = scanNct lns
+          case Map.lookup "foo" m of
+            Nothing -> assertFailure "no findings"
+            Just fs -> case fs of
+              [f] -> assertEqual "reason" VarShift (nctReason f)
+              _ -> assertFailure "expected 1 finding"
+
+  , testCase "no finding: lsl with imm" $ do
+      -- lsl x0, x1, #5 should NOT flag (immediate shift)
+      let src = "foo:\n  lsl x0, x1, #5\n"
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> do
+          let m = scanNct lns
+          assertEqual "no findings" Nothing (Map.lookup "foo" m)
+
+  , testCase "reg-index: ldr [xN, xM]" $ do
+      let src = "foo:\n  ldr x0, [x1, x2]\n"
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> do
+          let m = scanNct lns
+          case Map.lookup "foo" m of
+            Nothing -> assertFailure "no findings"
+            Just fs -> case fs of
+              [f] -> assertEqual "reason" RegIndexAddr (nctReason f)
+              _ -> assertFailure "expected 1 finding"
+
+  , testCase "reg-index: str [xN, xM, lsl #3]" $ do
+      let src = "foo:\n  str x0, [x1, x2, lsl #3]\n"
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> do
+          let m = scanNct lns
+          case Map.lookup "foo" m of
+            Nothing -> assertFailure "no findings"
+            Just fs -> case fs of
+              [f] -> assertEqual "reason" RegIndexAddr (nctReason f)
+              _ -> assertFailure "expected 1 finding"
+
+  , testCase "no finding: ldr [xN, #imm]" $ do
+      -- Immediate offset is safe
+      let src = "foo:\n  ldr x0, [x1, #8]\n"
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> do
+          let m = scanNct lns
+          assertEqual "no findings" Nothing (Map.lookup "foo" m)
+
+  , testCase "grouping by function symbol" $ do
+      let src = T.unlines
+            [ "_foo:"
+            , "  cbz x0, L1"
+            , "L1:"
+            , "  ret"
+            , "_bar:"
+            , "  udiv x0, x1, x2"
+            , "  br x8"
+            , "  ret"
+            ]
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> do
+          let m = scanNct lns
+          assertEqual "foo: 1 finding" (Just 1) (fmap length (Map.lookup "_foo" m))
+          assertEqual "bar: 2 findings" (Just 2) (fmap length (Map.lookup "_bar" m))
+          -- L1 is local, findings should stay with _foo
+          assertEqual "L1 not a key" Nothing (Map.lookup "L1" m)
   ]
