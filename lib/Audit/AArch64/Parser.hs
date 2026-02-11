@@ -86,7 +86,7 @@ pLabelOrInstrLine ln = do
   case mColon of
     Just _ -> do
       -- Label line: name is the label
-      sc
+      hspace
       mInstr <- optional pInstr
       hspace
       void (optional pComment)
