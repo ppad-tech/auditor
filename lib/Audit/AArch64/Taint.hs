@@ -13,6 +13,8 @@
 -- Public registers are those derived from known-safe sources (stack
 -- pointers, heap pointers, constants). Registers with unknown or
 -- secret-derived values are flagged when used in memory addressing.
+--
+-- Uses SmallArray-backed register storage for efficient O(1) lookups.
 
 module Audit.AArch64.Taint (
     TaintState
@@ -50,6 +52,12 @@ import Audit.AArch64.Types
   ( Reg(..), Instr(..), Line(..), Operand(..), AddrMode(..)
   , Taint(..), joinTaint, Provenance(..), joinProvenance
   , TaintConfig(..), ArgPolicy(..)
+  , regIndex, regCount
+  )
+import Control.Monad.ST (runST)
+import Data.Primitive.SmallArray
+  ( SmallArray, indexSmallArray, newSmallArray, writeSmallArray
+  , freezeSmallArray, thawSmallArray, sizeofSmallArray
   )
 import Data.IntMap.Strict (IntMap)
 import qualified Data.IntMap.Strict as IM
@@ -62,13 +70,14 @@ import Data.Text (Text)
 
 -- | Taint state: maps registers to their publicness, plus stack slots.
 -- Also tracks provenance for upgrading Unknown to Public when provable.
+-- Uses SmallArray for O(1) register lookups (indexed by regIndex).
 data TaintState = TaintState
-  { tsRegs      :: !(Map Reg Taint)
-    -- ^ Register taints
+  { tsRegs      :: !(SmallArray Taint)
+    -- ^ Register taints (indexed by regIndex)
   , tsStack     :: !(IntMap Taint)
     -- ^ Stack slot taints (keyed by SP offset)
-  , tsProv      :: !(Map Reg Provenance)
-    -- ^ Register provenance
+  , tsProv      :: !(SmallArray Provenance)
+    -- ^ Register provenance (indexed by regIndex)
   , tsStackProv :: !(IntMap Provenance)
     -- ^ Stack slot provenance (keyed by SP offset)
   } deriving (Eq, Show)
@@ -98,23 +107,45 @@ publicRoots =
   , XZR, WZR -- Zero registers
   ]
 
--- | Empty taint state (no known taints).
+-- | Empty taint state (all Bottom/ProvUnknown).
+-- Bottom is the identity for join, representing "no information yet".
 emptyTaintState :: TaintState
 emptyTaintState = TaintState
-  { tsRegs      = Map.empty
+  { tsRegs      = defaultTaintArray
   , tsStack     = IM.empty
-  , tsProv      = Map.empty
+  , tsProv      = defaultProvArray
   , tsStackProv = IM.empty
   }
 
+-- | Default array with all Bottom taints (identity for join).
+defaultTaintArray :: SmallArray Taint
+defaultTaintArray = runST $ do
+  arr <- newSmallArray regCount Bottom
+  freezeSmallArray arr 0 regCount
+
+-- | Default array with all ProvBottom provenances (identity for join).
+defaultProvArray :: SmallArray Provenance
+defaultProvArray = runST $ do
+  arr <- newSmallArray regCount ProvBottom
+  freezeSmallArray arr 0 regCount
+
 -- | Initial taint state with public roots marked.
+-- Non-public-root registers start at Unknown (truly unknown at function entry).
 initTaintState :: TaintState
-initTaintState = TaintState
-  { tsRegs      = Map.fromList [(r, Public) | r <- publicRoots]
-  , tsStack     = IM.empty
-  , tsProv      = Map.fromList [(r, ProvPublic) | r <- publicRoots]
-  , tsStackProv = IM.empty
-  }
+initTaintState = runST $ do
+  regs <- newSmallArray regCount Unknown
+  prov <- newSmallArray regCount ProvUnknown
+  -- Mark public roots
+  mapM_ (\r -> writeSmallArray regs (regIndex r) Public) publicRoots
+  mapM_ (\r -> writeSmallArray prov (regIndex r) ProvPublic) publicRoots
+  regsArr <- freezeSmallArray regs 0 regCount
+  provArr <- freezeSmallArray prov 0 regCount
+  pure $ TaintState
+    { tsRegs      = regsArr
+    , tsStack     = IM.empty
+    , tsProv      = provArr
+    , tsStackProv = IM.empty
+    }
 
 -- | Seed argument registers according to policy.
 -- Secret registers are marked Secret with ProvUnknown.
@@ -127,22 +158,16 @@ seedArgs policy st =
       st2 = Set.foldr markSecret st1 (apSecret policy)
   in  st2
   where
-    markPublic r s = s
-      { tsRegs = Map.insert r Public (tsRegs s)
-      , tsProv = Map.insert r ProvPublic (tsProv s)
-      }
-    markSecret r s = s
-      { tsRegs = Map.insert r Secret (tsRegs s)
-      , tsProv = Map.insert r ProvUnknown (tsProv s)
-      }
+    markPublic r s = setTaintProv r Public ProvPublic s
+    markSecret r s = setTaintProv r Secret ProvUnknown s
 
 -- | Get the taint of a register.
 getTaint :: Reg -> TaintState -> Taint
-getTaint r st = Map.findWithDefault Unknown r (tsRegs st)
+getTaint r st = indexSmallArray (tsRegs st) (regIndex r)
 
 -- | Get the provenance of a register.
 getProvenance :: Reg -> TaintState -> Provenance
-getProvenance r st = Map.findWithDefault ProvUnknown r (tsProv st)
+getProvenance r st = indexSmallArray (tsProv st) (regIndex r)
 
 -- | Analyze a single line, updating taint state.
 analyzeLine :: Line -> TaintState -> TaintState
@@ -152,7 +177,7 @@ analyzeLine l st = case lineInstr l of
 
 -- | Analyze a basic block, threading taint state through.
 analyzeBlock :: [Line] -> TaintState -> TaintState
-analyzeBlock lns st = foldl (flip analyzeLine) st lns
+analyzeBlock lns st = foldl' (flip analyzeLine) st lns
 
 -- | Transfer function for taint analysis.
 --
@@ -364,14 +389,23 @@ transfer instr st = case instr of
 
 -- | Set taint for a register.
 setTaint :: Reg -> Taint -> TaintState -> TaintState
-setTaint r t st = st { tsRegs = Map.insert r t (tsRegs st) }
+setTaint r t st = st { tsRegs = updateSmallArray (regIndex r) t (tsRegs st) }
 
 -- | Set both taint and provenance for a register.
 setTaintProv :: Reg -> Taint -> Provenance -> TaintState -> TaintState
 setTaintProv r t p st = st
-  { tsRegs = Map.insert r t (tsRegs st)
-  , tsProv = Map.insert r p (tsProv st)
+  { tsRegs = updateSmallArray idx t (tsRegs st)
+  , tsProv = updateSmallArray idx p (tsProv st)
   }
+  where
+    idx = regIndex r
+
+-- | Update a single element in a SmallArray (copy-on-write).
+updateSmallArray :: Int -> a -> SmallArray a -> SmallArray a
+updateSmallArray idx val arr = runST $ do
+  marr <- thawSmallArray arr 0 (sizeofSmallArray arr)
+  writeSmallArray marr idx val
+  freezeSmallArray marr 0 (sizeofSmallArray arr)
 
 -- | Set taint for a loaded value, preserving public roots.
 -- Public roots (SP, X19-X21, X28, etc.) stay public even when loaded
@@ -550,10 +584,14 @@ provJoin3 a b c = joinProvenance a (joinProvenance b c)
 -- Per AArch64 ABI, x0-x17 are caller-saved.
 -- Clears both taint and provenance.
 invalidateCallerSaved :: TaintState -> TaintState
-invalidateCallerSaved st = st
-  { tsRegs = foldr (\r -> Map.insert r Unknown) (tsRegs st) callerSaved
-  , tsProv = foldr (\r -> Map.insert r ProvUnknown) (tsProv st) callerSaved
-  }
+invalidateCallerSaved st = runST $ do
+  regs <- thawSmallArray (tsRegs st) 0 regCount
+  prov <- thawSmallArray (tsProv st) 0 regCount
+  mapM_ (\r -> writeSmallArray regs (regIndex r) Unknown) callerSaved
+  mapM_ (\r -> writeSmallArray prov (regIndex r) ProvUnknown) callerSaved
+  regsArr <- freezeSmallArray regs 0 regCount
+  provArr <- freezeSmallArray prov 0 regCount
+  pure $ st { tsRegs = regsArr, tsProv = provArr }
   where
     callerSaved =
       [ X0, X1, X2, X3, X4, X5, X6, X7
@@ -562,15 +600,31 @@ invalidateCallerSaved st = st
       ]
 
 -- | Join two taint states (element-wise join).
--- For registers in both, take the join. For registers in only one, keep.
+-- Register arrays are joined element-wise with joinTaint/joinProvenance.
 -- Stack slots and provenance are also joined element-wise.
 joinTaintState :: TaintState -> TaintState -> TaintState
 joinTaintState a b = TaintState
-  { tsRegs      = Map.unionWith joinTaint (tsRegs a) (tsRegs b)
+  { tsRegs      = joinSmallArrayWith joinTaint (tsRegs a) (tsRegs b)
   , tsStack     = IM.unionWith joinTaint (tsStack a) (tsStack b)
-  , tsProv      = Map.unionWith joinProvenance (tsProv a) (tsProv b)
+  , tsProv      = joinSmallArrayWith joinProvenance (tsProv a) (tsProv b)
   , tsStackProv = IM.unionWith joinProvenance (tsStackProv a) (tsStackProv b)
   }
+
+-- | Join two SmallArrays element-wise with a combining function.
+joinSmallArrayWith :: (a -> a -> a) -> SmallArray a -> SmallArray a
+                   -> SmallArray a
+joinSmallArrayWith f arr1 arr2 = runST $ do
+  let n = sizeofSmallArray arr1
+  result <- newSmallArray n (indexSmallArray arr1 0)
+  let go i
+        | i >= n    = pure ()
+        | otherwise = do
+            let v1 = indexSmallArray arr1 i
+                v2 = indexSmallArray arr2 i
+            writeSmallArray result i (f v1 v2)
+            go (i + 1)
+  go 0
+  freezeSmallArray result 0 n
 
 -- | Run forward dataflow analysis over a CFG.
 -- Returns the IN taint state for each block (indexed by block number).
@@ -581,10 +635,11 @@ runDataflow cfg
   where
     nBlocks = cfgBlockCount cfg
 
-    -- Initial states: all blocks start with public roots (GHC invariant)
-    initIn = IM.fromList [(i, initTaintState) | i <- [0..nBlocks-1]]
+    -- Only entry block starts with initTaintState; others get emptyTaintState
+    -- (which has Bottom for all registers, acting as identity for join).
+    initIn = IM.singleton 0 initTaintState
     initOut = IM.empty
-    initWorklist = IS.fromList [0..nBlocks-1]
+    initWorklist = IS.singleton 0
 
     go :: IntSet -> IntMap TaintState -> IntMap TaintState -> IntMap TaintState
     go worklist inStates outStates
@@ -623,13 +678,9 @@ newtype FuncSummary = FuncSummary { summaryState :: TaintState }
   deriving (Eq, Show)
 
 -- | Initial conservative summary: all caller-saved are Unknown.
+-- Uses the default empty taint state (all Unknown/ProvUnknown).
 initSummary :: FuncSummary
-initSummary = FuncSummary $ TaintState
-  { tsRegs      = Map.fromList [ (r, Unknown) | r <- callerSavedRegs ]
-  , tsStack     = IM.empty
-  , tsProv      = Map.fromList [ (r, ProvUnknown) | r <- callerSavedRegs ]
-  , tsStackProv = IM.empty
-  }
+initSummary = FuncSummary emptyTaintState
 
 -- | Caller-saved registers per AArch64 ABI.
 callerSavedRegs :: [Reg]
@@ -647,15 +698,18 @@ joinSummary (FuncSummary a) (FuncSummary b) =
 -- | Apply a function summary at a call site.
 -- Replaces caller-saved register taints and provenance with summary values.
 applySummary :: FuncSummary -> TaintState -> TaintState
-applySummary (FuncSummary summ) st = st
-  { tsRegs = foldr applyReg (tsRegs st) callerSavedRegs
-  , tsProv = foldr applyProv (tsProv st) callerSavedRegs
-  }
-  where
-    summRegs = tsRegs summ
-    summProv = tsProv summ
-    applyReg r s = Map.insert r (Map.findWithDefault Unknown r summRegs) s
-    applyProv r s = Map.insert r (Map.findWithDefault ProvUnknown r summProv) s
+applySummary (FuncSummary summ) st = runST $ do
+  regs <- thawSmallArray (tsRegs st) 0 regCount
+  prov <- thawSmallArray (tsProv st) 0 regCount
+  let summRegs = tsRegs summ
+      summProv = tsProv summ
+  mapM_ (\r -> do
+    let idx = regIndex r
+    writeSmallArray regs idx (indexSmallArray summRegs idx)
+    writeSmallArray prov idx (indexSmallArray summProv idx)) callerSavedRegs
+  regsArr <- freezeSmallArray regs 0 regCount
+  provArr <- freezeSmallArray prov 0 regCount
+  pure $ st { tsRegs = regsArr, tsProv = provArr }
 
 -- | Run dataflow analysis for a single function (subset of blocks).
 -- Returns the OUT state at return points (joined).
@@ -721,7 +775,7 @@ runFunctionBlocks cfg (entryIdx:rest) summaries = go initWorklist initIn IM.empt
 -- | Analyze a block, applying call summaries at bl instructions.
 analyzeBlockWithSummaries :: BasicBlock -> TaintState -> Map Text FuncSummary
                           -> TaintState
-analyzeBlockWithSummaries bb st0 summaries = foldl go st0 (bbLines bb)
+analyzeBlockWithSummaries bb st0 summaries = foldl' go st0 (bbLines bb)
   where
     go st l = case lineInstr l of
       Nothing -> st
@@ -782,27 +836,32 @@ runDataflowWithConfig tcfg cfg
   where
     nBlocks = cfgBlockCount cfg
 
-    -- Build a map from block index to entry taint state
-    -- Entry blocks of functions get their policy applied
+    -- Only initialize function entry blocks with their entry states.
+    -- Other blocks get emptyTaintState via findWithDefault during propagation.
     initIn = IM.fromList
-      [ (i, entryState i (indexBlock cfg i))
-      | i <- [0..nBlocks-1]
+      [ (idx, entryState idx bb)
+      | idx <- [0..nBlocks-1]
+      , let bb = indexBlock cfg idx
+      , isFuncEntry idx bb
       ]
+
+    isFuncEntry idx bb = case bbLabel bb of
+      Nothing -> idx == 0  -- Block 0 is always an entry if no label
+      Just lbl -> case functionBlocks cfg lbl of
+        (entry:_) -> entry == idx
+        []        -> False
 
     entryState idx bb =
       let base = initTaintState
       in  case bbLabel bb of
             Nothing -> base
             Just lbl ->
-              -- Check if this block is a function entry
-              case functionBlocks cfg lbl of
-                (entry:_) | entry == idx ->
-                  case Map.lookup lbl (tcPolicies tcfg) of
-                    Nothing -> base
-                    Just policy -> seedArgs policy base
-                _ -> base
+              case Map.lookup lbl (tcPolicies tcfg) of
+                Nothing -> base
+                Just policy -> seedArgs policy base
 
-    initWorklist = IS.fromList [0..nBlocks-1]
+    -- Start worklist with all function entry blocks
+    initWorklist = IS.fromList (IM.keys initIn)
 
     go worklist inStates outStates
       | IS.null worklist = inStates
