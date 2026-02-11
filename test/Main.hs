@@ -141,6 +141,47 @@ parserTests = testGroup "Parser" [
         Right lns -> case safeHead lns of
           Line _ Nothing (Just (Mov X0 (OpReg X1))) -> pure ()
           other -> assertFailure $ "unexpected: " ++ show other
+
+  -- Acquire/release and exclusive memory ops (IMPL20)
+  , testCase "parse ldar" $ do
+      let src = "ldar x0, [x1]\n"
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> case lineInstr (safeHead lns) of
+          Just (Ldar X0 (BaseImm X1 0)) -> pure ()
+          other -> assertFailure $ "unexpected: " ++ show other
+
+  , testCase "parse stlr" $ do
+      let src = "stlr x0, [x1]\n"
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> case lineInstr (safeHead lns) of
+          Just (Stlr X0 (BaseImm X1 0)) -> pure ()
+          other -> assertFailure $ "unexpected: " ++ show other
+
+  , testCase "parse stxr" $ do
+      let src = "stxr w0, x1, [x2]\n"
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> case lineInstr (safeHead lns) of
+          Just (Stxr W0 X1 (BaseImm X2 0)) -> pure ()
+          other -> assertFailure $ "unexpected: " ++ show other
+
+  , testCase "parse ldaxr" $ do
+      let src = "ldaxr x0, [x1]\n"
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> case lineInstr (safeHead lns) of
+          Just (Ldaxr X0 (BaseImm X1 0)) -> pure ()
+          other -> assertFailure $ "unexpected: " ++ show other
+
+  , testCase "parse stlxr" $ do
+      let src = "stlxr w0, x1, [x2]\n"
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> case lineInstr (safeHead lns) of
+          Just (Stlxr W0 X1 (BaseImm X2 0)) -> pure ()
+          other -> assertFailure $ "unexpected: " ++ show other
   ]
 
 safeHead :: [a] -> a
@@ -591,6 +632,63 @@ auditTests = testGroup "Audit" [
               SecretIndex X9 -> pure ()
               other -> assertFailure $ "wrong reason: " ++ show other
             _ -> assertFailure "expected one violation"
+
+  -- Acquire/release and exclusive memory ops (IMPL20)
+  , testCase "bad: ldar from unknown base" $ do
+      -- ldar should be checked like ldr
+      let src = T.unlines
+            [ "_foo:"
+            , "  ldar x8, [x0]"   -- x0 is unknown -> violation
+            , "  ret"
+            ]
+      case audit "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> do
+          assertEqual "one violation" 1 (length (arViolations ar))
+          case arViolations ar of
+            [v] -> case vReason v of
+              UnknownBase X0 -> pure ()
+              other -> assertFailure $ "wrong reason: " ++ show other
+            _ -> assertFailure "expected one violation"
+
+  , testCase "good: stlr to stack preserves taint" $ do
+      -- stlr should track stack slots like str
+      let src = T.unlines
+            [ "_foo:"
+            , "  adrp x8, _const@PAGE"  -- x8 = public
+            , "  stlr x8, [sp]"         -- Store public to stack
+            , "  ldr x9, [sp]"          -- Reload -> public
+            , "  ldr x10, [x9]"         -- Use as base -> safe
+            , "  ret"
+            ]
+      case audit "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
+
+  , testCase "good: stxr status register is public" $ do
+      -- stxr status register should be Public, allowing use as index
+      -- Note: w0 and x0 are separate in our model, so use w0 directly
+      let src = T.unlines
+            [ "_foo:"
+            , "  stxr w0, x1, [x21]"   -- w0 = status (public scalar)
+            , "  ldr x8, [x20, w0]"    -- Use w0 as index -> safe
+            , "  ret"
+            ]
+      case audit "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
+
+  , testCase "good: stlxr status register is public" $ do
+      -- stlxr status register should be Public
+      let src = T.unlines
+            [ "_foo:"
+            , "  stlxr w0, x1, [x21]"  -- w0 = status (public scalar)
+            , "  ldr x8, [x20, w0]"    -- Use w0 as index -> safe
+            , "  ret"
+            ]
+      case audit "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
   ]
 
 -- Inter-procedural tests

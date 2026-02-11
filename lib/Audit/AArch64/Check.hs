@@ -118,7 +118,28 @@ getMemoryAccess instr = case instr of
   Stur _ addr  -> Just addr
   Ldp _ _ addr -> Just addr
   Stp _ _ addr -> Just addr
-  _            -> Nothing
+  -- Acquire/release loads and stores
+  Ldar _ addr   -> Just addr
+  Ldarb _ addr  -> Just addr
+  Ldarh _ addr  -> Just addr
+  Stlr _ addr   -> Just addr
+  Stlrb _ addr  -> Just addr
+  Stlrh _ addr  -> Just addr
+  -- Exclusive loads and stores
+  Ldxr _ addr    -> Just addr
+  Ldxrb _ addr   -> Just addr
+  Ldxrh _ addr   -> Just addr
+  Stxr _ _ addr  -> Just addr
+  Stxrb _ _ addr -> Just addr
+  Stxrh _ _ addr -> Just addr
+  -- Acquire-exclusive and release-exclusive
+  Ldaxr _ addr    -> Just addr
+  Ldaxrb _ addr   -> Just addr
+  Ldaxrh _ addr   -> Just addr
+  Stlxr _ _ addr  -> Just addr
+  Stlxrb _ _ addr -> Just addr
+  Stlxrh _ _ addr -> Just addr
+  _               -> Nothing
 
 -- | Check an addressing mode for violations.
 checkAddrMode :: Text -> Int -> Instr -> AddrMode -> TaintState -> [Violation]

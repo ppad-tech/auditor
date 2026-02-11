@@ -388,6 +388,48 @@ transfer instr st = case instr of
   Stur src addr -> storeToStack src addr st
   Stp src1 src2 addr -> storePairToStack src1 src2 addr st
 
+  -- Acquire/release loads (same as regular loads)
+  Ldar dst addr -> loadFromStack dst addr st
+  Ldarb dst addr -> loadFromStack dst addr st
+  Ldarh dst addr -> loadFromStack dst addr st
+
+  -- Release stores (same as regular stores)
+  Stlr src addr -> storeToStack src addr st
+  Stlrb src addr -> storeToStack src addr st
+  Stlrh src addr -> storeToStack src addr st
+
+  -- Exclusive loads (same as regular loads)
+  Ldxr dst addr -> loadFromStack dst addr st
+  Ldxrb dst addr -> loadFromStack dst addr st
+  Ldxrh dst addr -> loadFromStack dst addr st
+
+  -- Exclusive stores: status reg is Public scalar, src participates in store
+  Stxr status src addr ->
+    let st' = storeToStack src addr st
+    in  setTaintProvKind status Public ProvPublic KindScalar st'
+  Stxrb status src addr ->
+    let st' = storeToStack src addr st
+    in  setTaintProvKind status Public ProvPublic KindScalar st'
+  Stxrh status src addr ->
+    let st' = storeToStack src addr st
+    in  setTaintProvKind status Public ProvPublic KindScalar st'
+
+  -- Acquire-exclusive loads (same as regular loads)
+  Ldaxr dst addr -> loadFromStack dst addr st
+  Ldaxrb dst addr -> loadFromStack dst addr st
+  Ldaxrh dst addr -> loadFromStack dst addr st
+
+  -- Release-exclusive stores: status reg is Public scalar
+  Stlxr status src addr ->
+    let st' = storeToStack src addr st
+    in  setTaintProvKind status Public ProvPublic KindScalar st'
+  Stlxrb status src addr ->
+    let st' = storeToStack src addr st
+    in  setTaintProvKind status Public ProvPublic KindScalar st'
+  Stlxrh status src addr ->
+    let st' = storeToStack src addr st
+    in  setTaintProvKind status Public ProvPublic KindScalar st'
+
   -- Conditionals: result is scalar (conservative)
   Cmp _ _ -> st
   Cmn _ _ -> st

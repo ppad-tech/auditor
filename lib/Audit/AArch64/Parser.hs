@@ -213,6 +213,30 @@ parseByMnemonic m = case m of
   "ldp"  -> Ldp <$> pReg <*> (pComma *> pReg) <*> (pComma *> pAddrMode)
   "stp"  -> Stp <$> pReg <*> (pComma *> pReg) <*> (pComma *> pAddrMode)
 
+  -- Acquire/release loads and stores
+  "ldar"  -> Ldar <$> pReg <*> (pComma *> pAddrMode)
+  "ldarb" -> Ldarb <$> pReg <*> (pComma *> pAddrMode)
+  "ldarh" -> Ldarh <$> pReg <*> (pComma *> pAddrMode)
+  "stlr"  -> Stlr <$> pReg <*> (pComma *> pAddrMode)
+  "stlrb" -> Stlrb <$> pReg <*> (pComma *> pAddrMode)
+  "stlrh" -> Stlrh <$> pReg <*> (pComma *> pAddrMode)
+
+  -- Exclusive loads and stores
+  "ldxr"  -> Ldxr <$> pReg <*> (pComma *> pAddrMode)
+  "ldxrb" -> Ldxrb <$> pReg <*> (pComma *> pAddrMode)
+  "ldxrh" -> Ldxrh <$> pReg <*> (pComma *> pAddrMode)
+  "stxr"  -> Stxr <$> pReg <*> (pComma *> pReg) <*> (pComma *> pAddrMode)
+  "stxrb" -> Stxrb <$> pReg <*> (pComma *> pReg) <*> (pComma *> pAddrMode)
+  "stxrh" -> Stxrh <$> pReg <*> (pComma *> pReg) <*> (pComma *> pAddrMode)
+
+  -- Acquire-exclusive loads and release-exclusive stores
+  "ldaxr"  -> Ldaxr <$> pReg <*> (pComma *> pAddrMode)
+  "ldaxrb" -> Ldaxrb <$> pReg <*> (pComma *> pAddrMode)
+  "ldaxrh" -> Ldaxrh <$> pReg <*> (pComma *> pAddrMode)
+  "stlxr"  -> Stlxr <$> pReg <*> (pComma *> pReg) <*> (pComma *> pAddrMode)
+  "stlxrb" -> Stlxrb <$> pReg <*> (pComma *> pReg) <*> (pComma *> pAddrMode)
+  "stlxrh" -> Stlxrh <$> pReg <*> (pComma *> pReg) <*> (pComma *> pAddrMode)
+
   -- Compare and select
   "cmp"  -> Cmp <$> pReg <*> (pComma *> pOperand)
   "cmn"  -> Cmn <$> pReg <*> (pComma *> pOperand)

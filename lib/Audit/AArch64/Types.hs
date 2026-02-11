@@ -252,6 +252,27 @@ data Instr
   | Stur !Reg !AddrMode
   | Ldp !Reg !Reg !AddrMode
   | Stp !Reg !Reg !AddrMode
+  -- Acquire/release loads and stores
+  | Ldar !Reg !AddrMode
+  | Ldarb !Reg !AddrMode
+  | Ldarh !Reg !AddrMode
+  | Stlr !Reg !AddrMode
+  | Stlrb !Reg !AddrMode
+  | Stlrh !Reg !AddrMode
+  -- Exclusive loads and stores
+  | Ldxr !Reg !AddrMode
+  | Ldxrb !Reg !AddrMode
+  | Ldxrh !Reg !AddrMode
+  | Stxr !Reg !Reg !AddrMode   -- status, src, addr
+  | Stxrb !Reg !Reg !AddrMode
+  | Stxrh !Reg !Reg !AddrMode
+  -- Acquire-exclusive loads and release-exclusive stores
+  | Ldaxr !Reg !AddrMode
+  | Ldaxrb !Reg !AddrMode
+  | Ldaxrh !Reg !AddrMode
+  | Stlxr !Reg !Reg !AddrMode  -- status, src, addr
+  | Stlxrb !Reg !Reg !AddrMode
+  | Stlxrh !Reg !Reg !AddrMode
   -- Compare and select
   | Cmp !Reg !Operand
   | Cmn !Reg !Operand
