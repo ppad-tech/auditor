@@ -44,6 +44,7 @@ module Audit.AArch64 (
 
     -- * Re-exports
   , ParseError
+  , showParseError
   ) where
 
 import Audit.AArch64.CFG
@@ -86,7 +87,7 @@ auditFileWith auditor path = do
     Left err -> pure (Left (T.pack (show err)))
     Right src ->
       case auditor (T.pack path) src of
-        Left err -> pure (Left (T.pack (show err)))
+        Left err -> pure (Left (T.pack (showParseError err)))
         Right result -> pure (Right result)
 
 -- | Parse an assembly file without analysis. Returns line count on success.
@@ -97,5 +98,5 @@ parseFile path = do
     Left err -> pure (Left (T.pack (show err)))
     Right src ->
       case parseAsm src of
-        Left err -> pure (Left (T.pack (show err)))
+        Left err -> pure (Left (T.pack (showParseError err)))
         Right lns -> pure (Right (length lns))

@@ -12,6 +12,7 @@
 module Audit.AArch64.Parser (
     parseAsm
   , ParseError
+  , showParseError
   ) where
 
 import Audit.AArch64.Types
@@ -30,6 +31,10 @@ type ParseError = ParseErrorBundle Text Void
 -- | Parse assembly source into a list of lines.
 parseAsm :: Text -> Either ParseError [Line]
 parseAsm = parse (many pLine <* eof) "<asm>"
+
+-- | Format a parse error succinctly (no giant input dump).
+showParseError :: ParseError -> String
+showParseError = errorBundlePretty
 
 -- Space consumer (skips horizontal whitespace and comments, not newlines).
 sc :: Parser ()
@@ -105,7 +110,21 @@ pIdentifier = do
   where
     isIdentStart c = c == '_' || c == '.' || c == 'L' ||
                      (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-    isIdentChar c = isAlphaNum c || c == '_' || c == '.' || c == '$'
+    -- GHC NCG uses many special chars in symbols (operators, types, etc.)
+    -- Note: ':' excluded here (label terminator); use pSymbolIdent for refs
+    isIdentChar c = isAlphaNum c || c `elem` ("_.$'#()[]+-*/<>=!|&^~" :: String)
+
+-- | Like pIdentifier but allows ':' for GHC operator symbols (e.g., _:_con_info)
+pSymbolIdent :: Parser Text
+pSymbolIdent = do
+  c <- satisfy isIdentStart
+  cs <- takeWhileP Nothing isIdentChar
+  pure (T.cons c cs)
+  where
+    isIdentStart c = c == '_' || c == '.' || c == 'L' ||
+                     (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+    -- Include ':' for GHC operator symbols like _:_con_info
+    isIdentChar c = isAlphaNum c || c `elem` ("_.$'#()[]+-*/<>=!|&^~:" :: String)
 
 pInstr :: Parser Instr
 pInstr = do
@@ -391,7 +410,7 @@ pSymbolRef :: Parser Text
 pSymbolRef = lexeme $ do
   -- Handle =literal, @PAGE, @PAGEOFF suffixes, etc.
   hasPrefix <- option False (True <$ char '=')
-  name <- pIdentifier
+  name <- pSymbolIdent  -- Use pSymbolIdent to allow ':' in GHC symbols
   suffix <- optional pSymbolSuffix
   let base = if hasPrefix then T.cons '=' name else name
   pure (maybe base (base <>) suffix)
