@@ -1,4 +1,6 @@
 {-# OPTIONS_HADDOCK prune #-}
+{-# LANGUAGE DeriveAnyClass #-}
+{-# LANGUAGE DeriveGeneric #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- |
@@ -27,26 +29,28 @@ module Audit.AArch64.CFG (
   ) where
 
 import Audit.AArch64.Types
+import Control.DeepSeq (NFData)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
+import GHC.Generics (Generic)
 
 -- | A basic block: a sequence of instructions with a single entry point.
 data BasicBlock = BasicBlock
   { bbLabel  :: !(Maybe Text)  -- ^ Optional label at block start
   , bbLines  :: ![Line]        -- ^ Instructions in the block
   , bbSuccs  :: ![Text]        -- ^ Successor block labels
-  } deriving (Eq, Show)
+  } deriving (Eq, Show, Generic, NFData)
 
 -- | Control flow graph.
 data CFG = CFG
   { cfgBlocks    :: ![BasicBlock]         -- ^ All basic blocks
   , cfgLabelMap  :: !(Map Text Int)       -- ^ Label -> block index
   , cfgEntry     :: !Int                  -- ^ Entry block index
-  } deriving (Eq, Show)
+  } deriving (Eq, Show, Generic, NFData)
 
 -- | Get all labels defined in the CFG.
 blockLabels :: CFG -> Set Text

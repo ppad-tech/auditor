@@ -1,4 +1,5 @@
 {-# OPTIONS_HADDOCK prune #-}
+{-# LANGUAGE DeriveAnyClass #-}
 {-# LANGUAGE DeriveGeneric #-}
 {-# LANGUAGE OverloadedStrings #-}
 
@@ -44,6 +45,7 @@ module Audit.AArch64.Types (
   , emptyArgPolicy
   ) where
 
+import Control.DeepSeq (NFData)
 import Data.Aeson (ToJSON(..), FromJSON(..), (.=), (.:?), object, withObject)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -84,7 +86,7 @@ data Reg
   | Q8  | Q9  | Q10 | Q11 | Q12 | Q13 | Q14 | Q15
   | Q16 | Q17 | Q18 | Q19 | Q20 | Q21 | Q22 | Q23
   | Q24 | Q25 | Q26 | Q27 | Q28 | Q29 | Q30 | Q31
-  deriving (Eq, Ord, Show, Generic)
+  deriving (Eq, Ord, Show, Generic, NFData)
 
 instance ToJSON Reg where
   toJSON = toJSON . regName
@@ -147,7 +149,7 @@ data Shift
   = LSL !Int  -- ^ Logical shift left
   | LSR !Int  -- ^ Logical shift right
   | ASR !Int  -- ^ Arithmetic shift right
-  deriving (Eq, Show, Generic)
+  deriving (Eq, Show, Generic, NFData)
 
 instance ToJSON Shift
 
@@ -157,7 +159,7 @@ data Extend
   | SXTW  -- ^ Signed extend word
   | UXTX  -- ^ Unsigned extend doubleword
   | SXTX  -- ^ Signed extend doubleword
-  deriving (Eq, Show, Generic)
+  deriving (Eq, Show, Generic, NFData)
 
 instance ToJSON Extend
 
@@ -169,7 +171,7 @@ data Operand
   | OpExtendedReg !Reg !Extend     -- ^ Extended register
   | OpLabel !Text                  -- ^ Label reference
   | OpAddr !AddrMode               -- ^ Memory address
-  deriving (Eq, Show, Generic)
+  deriving (Eq, Show, Generic, NFData)
 
 instance ToJSON Operand
 
@@ -183,7 +185,7 @@ data AddrMode
   | PreIndex !Reg !Integer          -- ^ [xN, #imm]!
   | PostIndex !Reg !Integer         -- ^ [xN], #imm
   | Literal !Text                   -- ^ =label or PC-relative
-  deriving (Eq, Show, Generic)
+  deriving (Eq, Show, Generic, NFData)
 
 instance ToJSON AddrMode
 
@@ -271,7 +273,7 @@ data Instr
   | Svc !Integer
   -- Other (unparsed but recorded)
   | Other !Text ![Text]
-  deriving (Eq, Show, Generic)
+  deriving (Eq, Show, Generic, NFData)
 
 instance ToJSON Instr
 
@@ -280,7 +282,7 @@ data Line = Line
   { lineNum   :: !Int
   , lineLabel :: !(Maybe Text)
   , lineInstr :: !(Maybe Instr)
-  } deriving (Eq, Show, Generic)
+  } deriving (Eq, Show, Generic, NFData)
 
 instance ToJSON Line
 
@@ -289,7 +291,7 @@ data Taint
   = Public   -- ^ Known to be public (derived from stack/heap pointers)
   | Secret   -- ^ Known or assumed to be secret
   | Unknown  -- ^ Not yet determined
-  deriving (Eq, Ord, Show, Generic)
+  deriving (Eq, Ord, Show, Generic, NFData)
 
 instance ToJSON Taint
 
@@ -307,7 +309,7 @@ joinTaint _ _             = Unknown  -- Public+Unknown or Unknown+Unknown
 data Provenance
   = ProvPublic   -- ^ Derived from public root or constant
   | ProvUnknown  -- ^ Unknown origin (e.g., loaded from memory)
-  deriving (Eq, Ord, Show, Generic)
+  deriving (Eq, Ord, Show, Generic, NFData)
 
 instance ToJSON Provenance
 
@@ -323,7 +325,7 @@ data ViolationReason
   | UnknownBase !Reg     -- ^ Base register taint unknown
   | UnknownIndex !Reg    -- ^ Index register taint unknown
   | NonConstOffset       -- ^ Non-constant offset without masking
-  deriving (Eq, Show, Generic)
+  deriving (Eq, Show, Generic, NFData)
 
 instance ToJSON ViolationReason where
   toJSON (SecretBase r) =
@@ -343,7 +345,7 @@ data Violation = Violation
   , vLine   :: !Int
   , vInstr  :: !Instr
   , vReason :: !ViolationReason
-  } deriving (Eq, Show, Generic)
+  } deriving (Eq, Show, Generic, NFData)
 
 instance ToJSON Violation where
   toJSON v = object

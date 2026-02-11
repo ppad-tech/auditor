@@ -34,6 +34,7 @@ library
       base >= 4.9 && < 5
     , bytestring >= 0.9 && < 0.13
     , containers >= 0.6 && < 0.8
+    , deepseq >= 1.4 && < 1.6
     , megaparsec >= 9.0 && < 10
     , text >= 1.2 && < 2.2
     , aeson >= 2.0 && < 2.3
@@ -69,3 +70,31 @@ test-suite auditor-tests
     , tasty
     , tasty-hunit
     , text
+
+benchmark auditor-bench
+  type:                exitcode-stdio-1.0
+  default-language:    Haskell2010
+  hs-source-dirs:      bench
+  main-is:             Main.hs
+  ghc-options:
+    -rtsopts -Wall -O2
+  build-depends:
+      base
+    , bytestring
+    , criterion >= 1.5 && < 1.7
+    , ppad-auditor
+    , text
+
+benchmark auditor-weigh
+  type:                exitcode-stdio-1.0
+  default-language:    Haskell2010
+  hs-source-dirs:      bench
+  main-is:             Weight.hs
+  ghc-options:
+    -rtsopts -Wall -O2
+  build-depends:
+      base
+    , bytestring
+    , ppad-auditor
+    , text
+    , weigh >= 0.0.16 && < 0.1

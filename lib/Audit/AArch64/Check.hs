@@ -1,4 +1,6 @@
 {-# OPTIONS_HADDOCK prune #-}
+{-# LANGUAGE DeriveAnyClass #-}
+{-# LANGUAGE DeriveGeneric #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- |
@@ -25,17 +27,19 @@ module Audit.AArch64.Check (
 import Audit.AArch64.CFG
 import Audit.AArch64.Taint
 import Audit.AArch64.Types
+import Control.DeepSeq (NFData)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.Map.Strict as Map
-import Data.Text (Text)
 import Data.Maybe (fromMaybe)
+import Data.Text (Text)
+import GHC.Generics (Generic)
 
 -- | Result of auditing assembly.
 data AuditResult = AuditResult
   { arViolations :: ![Violation]
   , arLinesChecked :: !Int
   , arMemoryAccesses :: !Int
-  } deriving (Eq, Show)
+  } deriving (Eq, Show, Generic, NFData)
 
 instance Semigroup AuditResult where
   a <> b = AuditResult
