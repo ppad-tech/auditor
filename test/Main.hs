@@ -113,7 +113,7 @@ parserTests = testGroup "Parser" [
       let src = T.unlines
             [ "mov x0, x1"
             , "mov w0, w1"
-            , "mov d0, d1"    -- Other mnemonic treated as fallback
+            , "mov d0, d1"
             , "mov s0, s1"
             , "mov q0, q1"
             , "mov x0, sp"

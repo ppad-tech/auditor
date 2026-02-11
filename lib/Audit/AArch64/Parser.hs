@@ -93,13 +93,17 @@ pLabelOrInstrLine ln = do
       void (optional eol)
       pure (Line ln (Just name) mInstr)
     Nothing -> do
-      -- Instruction line: name is the mnemonic
-      sc
-      instr <- parseByMnemonic (T.toLower name)
-      hspace
-      void (optional pComment)
-      void (optional eol)
-      pure (Line ln Nothing (Just instr))
+      -- Instruction line: name must look like a valid mnemonic.
+      -- Guard: mnemonics start with alphanumeric or '.' (not '_' etc.)
+      case T.uncons name of
+        Just (c, _) | isAlphaNum c || c == '.' -> do
+          sc
+          instr <- parseByMnemonic (T.toLower name)
+          hspace
+          void (optional pComment)
+          void (optional eol)
+          pure (Line ln Nothing (Just instr))
+        _ -> fail "not a valid mnemonic"
 
 pIdentifier :: Parser Text
 pIdentifier = do
@@ -269,24 +273,26 @@ pComma :: Parser ()
 pComma = void (lexeme (char ','))
 
 -- Dispatch on first character to avoid trying all register types.
+-- All alternatives use try to ensure pReg doesn't consume on total failure,
+-- allowing callers to try pSymbolRef or other alternatives.
 pReg :: Parser Reg
 pReg = lexeme $ do
   c <- lookAhead anySingle
   case c of
-    'x' -> try pXReg <|> (XZR <$ string' "xzr")
-    'X' -> try pXReg <|> (XZR <$ string' "xzr")
-    'w' -> try pWReg <|> (WZR <$ string' "wzr")
-    'W' -> try pWReg <|> (WZR <$ string' "wzr")
-    'd' -> pDReg
-    'D' -> pDReg
-    's' -> try pSReg <|> (SP <$ string' "sp")
-    'S' -> try pSReg <|> (SP <$ string' "sp")
-    'q' -> pQReg
-    'Q' -> pQReg
-    'f' -> X29 <$ string' "fp"
-    'F' -> X29 <$ string' "fp"
-    'l' -> X30 <$ string' "lr"
-    'L' -> X30 <$ string' "lr"
+    'x' -> try pXReg <|> try (XZR <$ string' "xzr")
+    'X' -> try pXReg <|> try (XZR <$ string' "xzr")
+    'w' -> try pWReg <|> try (WZR <$ string' "wzr")
+    'W' -> try pWReg <|> try (WZR <$ string' "wzr")
+    'd' -> try pDReg
+    'D' -> try pDReg
+    's' -> try pSReg <|> try (SP <$ string' "sp")
+    'S' -> try pSReg <|> try (SP <$ string' "sp")
+    'q' -> try pQReg
+    'Q' -> try pQReg
+    'f' -> try (X29 <$ string' "fp")
+    'F' -> try (X29 <$ string' "fp")
+    'l' -> try (X30 <$ string' "lr")
+    'L' -> try (X30 <$ string' "lr")
     _   -> fail "not a register"
 
 pXReg :: Parser Reg
@@ -487,7 +493,7 @@ type AddrInner = Either (Either Integer Text) (Reg, Maybe (Either Shift Extend))
 pAddrModeInner :: Parser AddrInner
 pAddrModeInner = choice
   [ Left . Left <$> pImm
-  , Right <$> pRegWithModifier
+  , try (Right <$> pRegWithModifier)
   , Left . Right <$> pSymbolRef
   ]
 
