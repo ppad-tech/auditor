@@ -435,4 +435,30 @@ provenanceTests = testGroup "Provenance" [
       case audit "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
+
+  , testCase "good: pointer untagging preserves public provenance" $ do
+      -- Untagging a register with ProvPublic preserves provenance
+      let src = T.unlines
+            [ "foo:"
+            , "  mov x8, x20"                     -- x8 = Public, ProvPublic
+            , "  and x8, x8, #0xfffffffffffffff8" -- untag preserves ProvPublic
+            , "  ldr x0, [x8]"                    -- should be safe
+            , "  ret"
+            ]
+      case audit "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
+
+  , testCase "bad: pointer untagging doesn't upgrade unknown provenance" $ do
+      -- Untagging a register with ProvUnknown doesn't make it safe
+      let src = T.unlines
+            [ "foo:"
+            , "  ldr x8, [x20]"    -- x8 = Unknown, ProvUnknown
+            , "  and x8, x8, #-8"  -- untag doesn't upgrade ProvUnknown
+            , "  ldr x0, [x8]"     -- violation: x8 is Unknown, ProvUnknown
+            , "  ret"
+            ]
+      case audit "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> assertEqual "one violation" 1 (length (arViolations ar))
   ]

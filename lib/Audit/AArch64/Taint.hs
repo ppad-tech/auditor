@@ -205,10 +205,16 @@ transfer instr st = case instr of
     in  setTaintProv dst t p st
 
   -- Logical: result is join of operand taints/provenances
+  -- Special case: pointer untagging preserves ProvPublic provenance
   And dst r1 op ->
     let t = join2 (getTaint r1 st) (operandTaint op st)
         p = provJoin2 (getProvenance r1 st) (operandProv op st)
-    in  setTaintProv dst t p st
+        srcProv = getProvenance r1 st
+        -- Pointer untagging: preserve ProvPublic if source was ProvPublic
+        p' = if isPointerUntagMask op && srcProv == ProvPublic
+             then ProvPublic
+             else p
+    in  setTaintProv dst t p' st
   Orr dst r1 op ->
     let t = join2 (getTaint r1 st) (operandTaint op st)
         p = provJoin2 (getProvenance r1 st) (operandProv op st)
@@ -467,6 +473,16 @@ operandProv op st = case op of
   OpExtendedReg r _ -> getProvenance r st
   OpLabel _         -> ProvPublic
   OpAddr _          -> ProvUnknown  -- Address operand provenance is complex
+
+-- | Check if operand is a GHC pointer-untagging mask.
+-- GHC uses low 3 bits for pointer tagging; this mask clears them.
+-- Recognizing this pattern allows whitelisting heap traversal.
+isPointerUntagMask :: Operand -> Bool
+isPointerUntagMask (OpImm imm) =
+  imm == 0xfffffffffffffff8 ||  -- 64-bit mask
+  imm == 0xfffffff8 ||          -- 32-bit mask
+  imm == -8                     -- signed representation
+isPointerUntagMask _ = False
 
 -- | Get taint of address base register.
 addrBaseTaint :: AddrMode -> TaintState -> Taint

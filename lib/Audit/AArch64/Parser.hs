@@ -357,7 +357,10 @@ pShiftedRegOp = do
 pImm :: Parser Integer
 pImm = lexeme $ do
   void (optional (char '#'))
-  signed L.decimal
+  signed pNumber
+  where
+    pNumber = try pHex <|> L.decimal
+    pHex = string' "0x" *> L.hexadecimal  -- case-insensitive
 
 signed :: Parser Integer -> Parser Integer
 signed p = do
