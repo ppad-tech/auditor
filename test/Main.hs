@@ -479,6 +479,53 @@ auditTests = testGroup "Audit" [
       case audit "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
+
+  -- Heap taint propagation tests
+  , testCase "bad: heap store propagates secret to later load" $ do
+      -- Secret stored to heap should taint subsequent heap loads
+      -- Using public roots (x21 = Hp) as base addresses to avoid base violations
+      let src = T.unlines
+            [ "_foo:"
+            , "  str x0, [x21]"        -- Store secret x0 to heap (via Hp)
+            , "  ldr x9, [x21, #8]"    -- Load from heap -> gets heap taint
+            , "  ldr x1, [x20, x9]"    -- Use loaded value as index -> violation
+            , "  ret"
+            ]
+          cfg = TaintConfig $ Map.singleton "_foo"
+                  (ArgPolicy (Set.singleton X0) Set.empty)
+      case auditWithConfig cfg "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> do
+          assertEqual "one violation" 1 (length (arViolations ar))
+          case arViolations ar of
+            [v] -> case vReason v of
+              SecretIndex X9 -> pure ()
+              other -> assertFailure $ "wrong reason: " ++ show other
+            _ -> assertFailure "expected one violation"
+
+  , testCase "bad: heap taints join on multiple stores" $ do
+      -- Multiple stores to heap join; one secret contaminates all loads
+      -- Using public roots (x21 = Hp) as base addresses
+      let src = T.unlines
+            [ "_foo:"
+            , "  adrp x8, _const@PAGE"  -- x8 = public pointer
+            , "  str x8, [x21]"         -- Store public to heap
+            , "  str x0, [x21, #8]"     -- Store secret x0 to heap
+            , "  ldr x9, [x21, #16]"    -- Load from heap -> secret (joined)
+            , "  ldr x1, [x20, x9]"     -- Use as index -> violation
+            , "  ret"
+            ]
+          cfg = TaintConfig $ Map.singleton "_foo"
+                  (ArgPolicy (Set.singleton X0) Set.empty)
+      case auditWithConfig cfg "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> do
+          assertEqual "one violation" 1 (length (arViolations ar))
+          case arViolations ar of
+            [v] -> case vReason v of
+              SecretIndex X9 -> pure ()
+              other -> assertFailure $ "wrong reason: " ++ show other
+            _ -> assertFailure "expected one violation"
   ]
 
 -- Inter-procedural tests
