@@ -58,6 +58,7 @@ import qualified Data.IntSet as IS
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
+import Data.List (foldl')
 import Data.Text (Text)
 
 -- | Taint state: maps registers to their publicness, plus stack slots.
@@ -152,7 +153,7 @@ analyzeLine l st = case lineInstr l of
 
 -- | Analyze a basic block, threading taint state through.
 analyzeBlock :: [Line] -> TaintState -> TaintState
-analyzeBlock lns st = foldl (flip analyzeLine) st lns
+analyzeBlock lns st = foldl' (flip analyzeLine) st lns
 
 -- | Transfer function for taint analysis.
 --
@@ -672,7 +673,7 @@ runFunctionDataflow cfg blockIndices summaries =
                    ]
   in  case returnOuts of
         []     -> initTaintState  -- No return found, use init
-        (o:os) -> foldl joinTaintState o os
+        (o:os) -> foldl' joinTaintState o os
 
 -- | Check if block ends with a return instruction.
 endsWithRet :: BasicBlock -> Bool
@@ -721,7 +722,7 @@ runFunctionBlocks cfg (entryIdx:rest) summaries = go initWorklist initIn IM.empt
 -- | Analyze a block, applying call summaries at bl instructions.
 analyzeBlockWithSummaries :: BasicBlock -> TaintState -> Map Text FuncSummary
                           -> TaintState
-analyzeBlockWithSummaries bb st0 summaries = foldl go st0 (bbLines bb)
+analyzeBlockWithSummaries bb st0 summaries = foldl' go st0 (bbLines bb)
   where
     go st l = case lineInstr l of
       Nothing -> st
@@ -879,7 +880,7 @@ runFunctionDataflowWithConfig tcfg cfg funcName blockIndices summaries =
         ]
   in  case returnOuts of
         []     -> initTaintState
-        (o:os) -> foldl joinTaintState o os
+        (o:os) -> foldl' joinTaintState o os
 
 -- | Run function blocks with a custom entry state.
 runFunctionBlocksWithEntry :: CFG -> [Int] -> Map Text FuncSummary
