@@ -3,6 +3,7 @@
 module Main where
 
 import Audit.AArch64
+import Audit.AArch64.CallGraph
 import Audit.AArch64.Parser
 import Audit.AArch64.Taint
 import Audit.AArch64.Types
@@ -23,6 +24,7 @@ main = defaultMain $ testGroup "ppad-auditor" [
   , provenanceTests
   , taintConfigTests
   , nctTests
+  , callGraphTests
   ]
 
 -- Parser tests
@@ -1281,4 +1283,93 @@ nctTests = testGroup "NCT" [
           assertEqual "bar: 2 findings" (Just 2) (fmap length (Map.lookup "_bar" m))
           -- L1 is local, findings should stay with _foo
           assertEqual "L1 not a key" Nothing (Map.lookup "L1" m)
+  ]
+
+-- Call graph tests
+
+callGraphTests :: TestTree
+callGraphTests = testGroup "CallGraph" [
+    testCase "symbolExists: existing symbol" $ do
+      let src = T.unlines
+            [ "_foo:"
+            , "  ret"
+            ]
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> do
+          let cg = buildCallGraph lns
+          assertEqual "symbol exists" True (symbolExists "_foo" cg)
+
+  , testCase "symbolExists: missing symbol" $ do
+      let src = T.unlines
+            [ "_foo:"
+            , "  ret"
+            ]
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> do
+          let cg = buildCallGraph lns
+          assertEqual "symbol missing" False (symbolExists "_bar" cg)
+
+  , testCase "reachableSymbols: direct call" $ do
+      let src = T.unlines
+            [ "_foo:"
+            , "  bl _bar"
+            , "  ret"
+            , "_bar:"
+            , "  ret"
+            ]
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> do
+          let cg = buildCallGraph lns
+              reachable = reachableSymbols "_foo" cg
+          assertEqual "foo reachable" True (Set.member "_foo" reachable)
+          assertEqual "bar reachable" True (Set.member "_bar" reachable)
+          assertEqual "count" 2 (Set.size reachable)
+
+  , testCase "reachableSymbols: transitive call" $ do
+      let src = T.unlines
+            [ "_foo:"
+            , "  bl _bar"
+            , "  ret"
+            , "_bar:"
+            , "  bl _baz"
+            , "  ret"
+            , "_baz:"
+            , "  ret"
+            ]
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> do
+          let cg = buildCallGraph lns
+              reachable = reachableSymbols "_foo" cg
+          assertEqual "baz reachable from foo" True (Set.member "_baz" reachable)
+          assertEqual "count" 3 (Set.size reachable)
+
+  , testCase "reachableSymbols: no callees" $ do
+      let src = T.unlines
+            [ "_foo:"
+            , "  ret"
+            , "_bar:"
+            , "  ret"
+            ]
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> do
+          let cg = buildCallGraph lns
+              reachable = reachableSymbols "_foo" cg
+          assertEqual "only foo reachable" (Set.singleton "_foo") reachable
+
+  , testCase "reachableSymbols: missing root returns empty" $ do
+      let src = T.unlines
+            [ "_foo:"
+            , "  ret"
+            ]
+      case parseAsm src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right lns -> do
+          let cg = buildCallGraph lns
+              reachable = reachableSymbols "_missing" cg
+          assertEqual "empty set" Set.empty reachable
   ]

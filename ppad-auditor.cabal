@@ -25,6 +25,7 @@ library
       -Wall
   exposed-modules:
       Audit.AArch64
+      Audit.AArch64.CallGraph
       Audit.AArch64.Types
       Audit.AArch64.Parser
       Audit.AArch64.CFG

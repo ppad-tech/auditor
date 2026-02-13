@@ -7,10 +7,11 @@ import Audit.AArch64
   , TaintConfig(..)
   , NctReason(..), NctFinding(..), nctLine, nctInstr, nctReason
   , LineMap, isGhcRuntimeFinding
+  , SymbolScanResult(..)
   , auditFile, auditFileInterProc
   , auditFileWithConfig, auditFileInterProcWithConfig
   , parseFile, regName, loadTaintConfig
-  , scanNctFile
+  , scanNctFile, scanNctFileForSymbol
   )
 import Audit.AArch64.Types (Instr)
 import Data.Aeson (encode)
@@ -33,6 +34,7 @@ data Options = Options
   , optScanNct        :: !Bool
   , optNctDetail      :: !Bool
   , optShowGhcRuntime :: !Bool
+  , optSymbol         :: !(Maybe Text)
   } deriving (Eq, Show)
 
 optParser :: Parser Options
@@ -85,6 +87,12 @@ optParser = Options
       ( long "show-ghc-runtime"
      <> help "Show GHC runtime patterns in NCT scan (hidden by default)"
       )
+  <*> optional (strOption
+      ( long "symbol"
+     <> short 's'
+     <> metavar "SYMBOL"
+     <> help "Analyze only this symbol and its callees (NCT scan mode)"
+      ))
 
 optInfo :: ParserInfo Options
 optInfo = info (optParser <**> helper)
@@ -107,14 +115,23 @@ main = do
           TIO.putStrLn $ "Parsed " <> T.pack (show n) <> " lines"
           exitSuccess
     else if optScanNct opts
-    then do
-      result <- scanNctFile (optInput opts)
-      case result of
-        Left err -> do
-          TIO.putStrLn $ "Error: " <> err
-          exitFailure
-        Right (lineMap, findings) ->
-          outputNct opts lineMap findings
+    then case optSymbol opts of
+      Just sym -> do
+        result <- scanNctFileForSymbol sym (optInput opts)
+        case result of
+          Left err -> do
+            TIO.putStrLn $ "Error: " <> err
+            exitFailure
+          Right ssr ->
+            outputNctSymbol opts ssr
+      Nothing -> do
+        result <- scanNctFile (optInput opts)
+        case result of
+          Left err -> do
+            TIO.putStrLn $ "Error: " <> err
+            exitFailure
+          Right (lineMap, findings) ->
+            outputNct opts lineMap findings
     else do
       -- Load taint config if provided
       mcfg <- case optTaintConfig opts of
@@ -169,6 +186,32 @@ outputText opts ar = do
                <> " unknown (use -u to show)"
         else pure ()
   if null vs
+    then exitSuccess
+    else exitFailure
+
+-- | Output NCT scan results for a specific symbol and its callees.
+outputNctSymbol :: Options -> SymbolScanResult -> IO ()
+outputNctSymbol opts ssr = do
+  let lineMap = ssrLineMap ssr
+      findings = ssrFindings ssr
+      showGhc = optShowGhcRuntime opts
+      isReal = not . isGhcRuntimeFinding lineMap
+      filterFindings = if showGhc then id else filter isReal
+      syms = [(sym, filterFindings fs) | (sym, fs) <- Map.toList findings]
+      realSyms = filter (not . null . snd) syms
+      total = sum (map (length . snd) realSyms)
+  if optNctDetail opts
+    then mapM_ (printNctDetail showGhc lineMap) realSyms
+    else mapM_ (printNctSummary showGhc lineMap) realSyms
+  if optQuiet opts
+    then pure ()
+    else do
+      TIO.putStrLn ""
+      TIO.putStrLn $ "Root symbol:       " <> ssrRootSymbol ssr
+      TIO.putStrLn $ "Reachable symbols: " <> T.pack (show (ssrReachable ssr))
+      TIO.putStrLn $ "With findings:     " <> T.pack (show (length realSyms))
+      TIO.putStrLn $ "NCT findings:      " <> T.pack (show total)
+  if total == 0
     then exitSuccess
     else exitFailure
 

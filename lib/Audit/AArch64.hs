@@ -42,6 +42,8 @@ module Audit.AArch64 (
     -- * NCT scanner
   , scanNct
   , scanNctFile
+  , scanNctFileForSymbol
+  , SymbolScanResult(..)
   , NctReason(..)
   , NctFinding(..)
     -- ** GHC runtime classification
@@ -49,6 +51,11 @@ module Audit.AArch64 (
   , buildLineMap
   , isGhcRuntimeFinding
   , filterGhcRuntime
+    -- ** Call graph
+  , CallGraph
+  , buildCallGraph
+  , reachableSymbols
+  , symbolExists
 
     -- * Results
   , AuditResult(..)
@@ -68,7 +75,14 @@ module Audit.AArch64 (
   , showParseError
   ) where
 
-import Audit.AArch64.CFG
+import Audit.AArch64.CFG hiding (buildCallGraph)
+import Audit.AArch64.CallGraph
+  ( CallGraph
+  , buildCallGraph
+  , reachableSymbols
+  , symbolExists
+  )
+import qualified Audit.AArch64.CallGraph as CG (buildCallGraph)
 import Audit.AArch64.Check
 import Audit.AArch64.NCT
   ( NctReason(..), NctFinding(..), scanNct
@@ -82,6 +96,7 @@ import Audit.AArch64.Types
 import Data.Aeson (eitherDecodeStrict')
 import qualified Data.ByteString as BS
 import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Text.Encoding (decodeUtf8')
@@ -179,3 +194,50 @@ scanNctFile path = do
           let lineMap = buildLineMap lns
               findings = scanNct lns
           in  pure (Right (lineMap, findings))
+
+-- | Result of symbol-focused NCT scan.
+data SymbolScanResult = SymbolScanResult
+  { ssrRootSymbol   :: !Text
+  -- ^ The requested root symbol
+  , ssrReachable    :: !Int
+  -- ^ Number of reachable symbols (including root)
+  , ssrLineMap      :: !LineMap
+  -- ^ Line map for GHC runtime classification
+  , ssrFindings     :: !(Map.Map Text [NctFinding])
+  -- ^ Findings filtered to reachable symbols only
+  }
+
+-- | Scan an assembly file for NCT instructions, focused on a specific symbol.
+--
+-- Uses call graph analysis to find all symbols reachable from the given
+-- root symbol and returns findings only for those symbols.
+--
+-- Returns 'Left' if parsing fails or the symbol doesn't exist.
+scanNctFileForSymbol
+  :: Text      -- ^ Root symbol to analyze
+  -> FilePath  -- ^ Assembly file path
+  -> IO (Either Text SymbolScanResult)
+scanNctFileForSymbol rootSym path = do
+  bs <- BS.readFile path
+  case decodeUtf8' bs of
+    Left err -> pure (Left (T.pack (show err)))
+    Right src ->
+      case parseAsm src of
+        Left err -> pure (Left (T.pack (showParseError err)))
+        Right lns -> do
+          let callGraph = CG.buildCallGraph lns
+          if not (symbolExists rootSym callGraph)
+            then pure (Left ("symbol not found: " <> rootSym))
+            else do
+              let reachable = reachableSymbols rootSym callGraph
+                  lineMap = buildLineMap lns
+                  allFindings = scanNct lns
+                  -- Filter to only reachable symbols
+                  filtered = Map.filterWithKey
+                    (\sym _ -> Set.member sym reachable) allFindings
+              pure $ Right $ SymbolScanResult
+                { ssrRootSymbol = rootSym
+                , ssrReachable  = Set.size reachable
+                , ssrLineMap    = lineMap
+                , ssrFindings   = filtered
+                }
