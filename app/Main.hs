@@ -202,7 +202,7 @@ printFindingIndented lineMap f =
       content = T.pack (show (nctLine f)) <> ": "
              <> nctReasonText (nctReason f) <> ": " <> instrText (nctInstr f)
       line = if isGhc
-             then "  (" <> content <> ")"
+             then "  (ghc runtime) " <> content
              else "  " <> content
   in  TIO.putStrLn line
 
@@ -214,7 +214,7 @@ printFinding lineMap sym f =
   let isGhc = isGhcRuntimeFinding lineMap f
       content = sym <> ":" <> T.pack (show (nctLine f)) <> ": "
              <> nctReasonText (nctReason f) <> ": " <> instrText (nctInstr f)
-      line = if isGhc then "(" <> content <> ")" else content
+      line = if isGhc then "(ghc runtime) " <> content else content
   in  TIO.putStrLn line
 
 nctReasonText :: NctReason -> Text
