@@ -179,6 +179,7 @@ isGhcRuntimeFinding lineMap f = case nctReason f of
   CondBranch     -> isHeapCheck || isNurseryCheck || isTagCheck
                  || isCafCheck || isArityCheck
   IndirectBranch -> isClosureEntry || isDictCall || isRtsCall
+  RegIndexAddr   -> isClosureTableLookup
   _              -> False
   where
     -- Check if conditional branch is a heap check (prev: cmp <r>, x28)
@@ -340,6 +341,38 @@ isGhcRuntimeFinding lineMap f = case nctReason f of
       Ldr r (BaseImm X19 _)   -> r == reg  -- BaseReg dispatch
       Ldur r (BaseImm X20 _)  -> r == reg
       Ldur r (BaseImm X19 _)  -> r == reg
+      _ -> False
+
+    -- Check if register-indexed access is a GHC closure table lookup
+    -- Pattern: adrp <base>, *_closure_tbl*; ldr <base>, [...]; ldr [base, idx]
+    -- Used for boxing Bool, Maybe constructors, etc.
+    isClosureTableLookup :: Bool
+    isClosureTableLookup = case getBaseReg (nctInstr f) of
+      Nothing  -> False
+      Just reg -> any (isClosureTableLoad reg) bbInstrs
+
+    -- Extract base register from a reg-indexed load/store
+    getBaseReg :: Instr -> Maybe Reg
+    getBaseReg instr = case instr of
+      Ldr _ addr  -> baseOfRegIndex addr
+      Ldrb _ addr -> baseOfRegIndex addr
+      Ldrh _ addr -> baseOfRegIndex addr
+      Str _ addr  -> baseOfRegIndex addr
+      Strb _ addr -> baseOfRegIndex addr
+      Strh _ addr -> baseOfRegIndex addr
+      _ -> Nothing
+
+    baseOfRegIndex :: AddrMode -> Maybe Reg
+    baseOfRegIndex addr = case addr of
+      BaseReg base _       -> Just base
+      BaseRegShift base _ _ -> Just base
+      BaseRegExtend base _ _ -> Just base
+      _ -> Nothing
+
+    -- Check if instruction loads closure table address into register
+    isClosureTableLoad :: Reg -> Instr -> Bool
+    isClosureTableLoad reg instr = case instr of
+      Adrp r label -> samePhysicalReg r reg && "_closure_tbl" `isInfixOf` label
       _ -> False
 
     -- Get instruction from preceding line
