@@ -17,12 +17,13 @@ module Audit.AArch64.CallGraph (
     -- * Queries
   , allSymbols
   , reachableSymbols
+  , reachingSymbols
   , symbolExists
   ) where
 
 import Audit.AArch64.CFG (isFunctionLabel)
 import Audit.AArch64.Types (Instr(..), Line(..))
-import Data.Graph (Graph, Vertex, graphFromEdges, reachable)
+import Data.Graph (Graph, Vertex, graphFromEdges, reachable, transposeG)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Set (Set)
@@ -85,6 +86,17 @@ reachableSymbols root cg = case cgVertexFromK cg root of
   Nothing -> Set.empty
   Just v  -> Set.fromList
     [sym | v' <- reachable (cgGraph cg) v
+         , let (_, sym, _) = cgNodeFromV cg v']
+
+-- | Get all symbols that can reach a target symbol (including the target).
+--
+-- This is the reverse of 'reachableSymbols': finds all potential callers.
+-- Returns empty set if the target symbol doesn't exist.
+reachingSymbols :: Text -> CallGraph -> Set Text
+reachingSymbols target cg = case cgVertexFromK cg target of
+  Nothing -> Set.empty
+  Just v  -> Set.fromList
+    [sym | v' <- reachable (transposeG (cgGraph cg)) v
          , let (_, sym, _) = cgNodeFromV cg v']
 
 -- | Get all symbols in the call graph.

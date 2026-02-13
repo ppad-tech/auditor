@@ -8,7 +8,8 @@ import Audit.AArch64
   , NctReason(..), NctFinding(..), nctLine, nctInstr, nctReason
   , LineMap, isGhcRuntimeFinding
   , SymbolScanResult(..)
-  , buildCallGraph, allSymbols
+  , buildCallGraph, allSymbols, reachableSymbols, reachingSymbols
+  , symbolExists
   , auditFile, auditFileInterProc
   , auditFileWithConfig, auditFileInterProcWithConfig
   , parseFile, regName, loadTaintConfig
@@ -42,6 +43,7 @@ data Options = Options
   , optSymbol         :: !(Maybe Text)
   , optListSymbols    :: !Bool
   , optSymbolFilter   :: !(Maybe Text)
+  , optCallers        :: !Bool
   } deriving (Eq, Show)
 
 optParser :: Parser Options
@@ -111,6 +113,11 @@ optParser = Options
      <> metavar "PATTERN"
      <> help "Filter symbols containing PATTERN (use with --list-symbols)"
       ))
+  <*> switch
+      ( long "callers"
+     <> short 'c'
+     <> help "Show callers instead of callees (use with --symbol)"
+      )
 
 optInfo :: ParserInfo Options
 optInfo = info (optParser <**> helper)
@@ -210,6 +217,7 @@ outputText opts ar = do
     else exitFailure
 
 -- | List all function symbols in the assembly file.
+-- With --symbol, lists callees (or callers with --callers).
 listSymbols :: Options -> IO ()
 listSymbols opts = do
   bs <- BS.readFile (optInput opts)
@@ -224,15 +232,37 @@ listSymbols opts = do
           exitFailure
         Right lns -> do
           let cg = buildCallGraph lns
-              syms = Set.toAscList (allSymbols cg)
-              filtered = case optSymbolFilter opts of
-                Nothing -> syms
-                Just pat -> filter (T.isInfixOf pat) syms
-          mapM_ TIO.putStrLn filtered
-          if optQuiet opts
-            then pure ()
-            else TIO.putStrLn $ "\n" <> T.pack (show (length filtered))
-                   <> " symbols"
+          case optSymbol opts of
+            Just sym
+              | not (symbolExists sym cg) -> do
+                  TIO.putStrLn $ "Error: symbol not found: " <> sym
+                  exitFailure
+              | optCallers opts -> do
+                  -- Show symbols that can reach this symbol
+                  let callers = Set.toAscList (reachingSymbols sym cg)
+                  mapM_ TIO.putStrLn callers
+                  if optQuiet opts
+                    then pure ()
+                    else TIO.putStrLn $ "\n" <> T.pack (show (length callers))
+                           <> " symbols can reach " <> sym
+              | otherwise -> do
+                  -- Show symbols reachable from this symbol
+                  let callees = Set.toAscList (reachableSymbols sym cg)
+                  mapM_ TIO.putStrLn callees
+                  if optQuiet opts
+                    then pure ()
+                    else TIO.putStrLn $ "\n" <> T.pack (show (length callees))
+                           <> " symbols reachable from " <> sym
+            Nothing -> do
+              let syms = Set.toAscList (allSymbols cg)
+                  filtered = case optSymbolFilter opts of
+                    Nothing -> syms
+                    Just pat -> filter (T.isInfixOf pat) syms
+              mapM_ TIO.putStrLn filtered
+              if optQuiet opts
+                then pure ()
+                else TIO.putStrLn $ "\n" <> T.pack (show (length filtered))
+                       <> " symbols"
 
 -- | Output NCT scan results for a specific symbol and its callees.
 outputNctSymbol :: Options -> SymbolScanResult -> IO ()

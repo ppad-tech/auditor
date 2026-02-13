@@ -56,6 +56,7 @@ module Audit.AArch64 (
   , buildCallGraph
   , allSymbols
   , reachableSymbols
+  , reachingSymbols
   , symbolExists
 
     -- * Results
@@ -82,6 +83,7 @@ import Audit.AArch64.CallGraph
   , buildCallGraph
   , allSymbols
   , reachableSymbols
+  , reachingSymbols
   , symbolExists
   )
 import qualified Audit.AArch64.CallGraph as CG (buildCallGraph)
