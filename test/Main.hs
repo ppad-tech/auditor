@@ -1175,65 +1175,50 @@ nctTests = testGroup "NCT" [
               [f] -> assertEqual "reason" Div (nctReason f)
               _ -> assertFailure "expected 1 finding"
 
-  , testCase "mul: mul" $ do
+  , testCase "no finding: mul (DIT)" $ do
+      -- mul is DIT per ARM docs
       let src = "foo:\n  mul x0, x1, x2\n"
       case parseAsm src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right lns -> do
           let m = scanNct lns
-          case Map.lookup "foo" m of
-            Nothing -> assertFailure "no findings"
-            Just fs -> case fs of
-              [f] -> assertEqual "reason" MulOp (nctReason f)
-              _ -> assertFailure "expected 1 finding"
+          assertEqual "no findings" Nothing (Map.lookup "foo" m)
 
-  , testCase "mul: madd" $ do
+  , testCase "no finding: madd (DIT)" $ do
+      -- madd is DIT per ARM docs
       let src = "foo:\n  madd x0, x1, x2, x3\n"
       case parseAsm src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right lns -> do
           let m = scanNct lns
-          case Map.lookup "foo" m of
-            Nothing -> assertFailure "no findings"
-            Just fs -> case fs of
-              [f] -> assertEqual "reason" MulOp (nctReason f)
-              _ -> assertFailure "expected 1 finding"
+          assertEqual "no findings" Nothing (Map.lookup "foo" m)
 
-  , testCase "mul: umulh" $ do
+  , testCase "no finding: umulh (DIT)" $ do
+      -- umulh is DIT per ARM docs
       let src = "foo:\n  umulh x0, x1, x2\n"
       case parseAsm src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right lns -> do
           let m = scanNct lns
-          case Map.lookup "foo" m of
-            Nothing -> assertFailure "no findings"
-            Just fs -> case fs of
-              [f] -> assertEqual "reason" MulOp (nctReason f)
-              _ -> assertFailure "expected 1 finding"
+          assertEqual "no findings" Nothing (Map.lookup "foo" m)
 
-  , testCase "var-shift: lsl with reg" $ do
+  , testCase "no finding: lsl with reg (DIT)" $ do
+      -- variable shifts are DIT per ARM docs
       let src = "foo:\n  lsl x0, x1, x2\n"
       case parseAsm src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right lns -> do
           let m = scanNct lns
-          case Map.lookup "foo" m of
-            Nothing -> assertFailure "no findings"
-            Just fs -> case fs of
-              [f] -> assertEqual "reason" VarShift (nctReason f)
-              _ -> assertFailure "expected 1 finding"
+          assertEqual "no findings" Nothing (Map.lookup "foo" m)
 
-  , testCase "var-shift: lsr with reg" $ do
+  , testCase "no finding: lsr with reg (DIT)" $ do
+      -- variable shifts are DIT per ARM docs
       let src = "foo:\n  lsr x0, x1, x2\n"
       case parseAsm src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right lns -> do
           let m = scanNct lns
-          case Map.lookup "foo" m of
-            Nothing -> assertFailure "no findings"
-            Just fs -> case fs of
-              [f] -> assertEqual "reason" VarShift (nctReason f)
-              _ -> assertFailure "expected 1 finding"
+          assertEqual "no findings" Nothing (Map.lookup "foo" m)
 
   , testCase "no finding: lsl with imm" $ do
       -- lsl x0, x1, #5 should NOT flag (immediate shift)

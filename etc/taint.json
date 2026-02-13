@@ -1,7 +1,6 @@
 {
   "_mul_wnaf_info": {
-    "secret": ["X23"],
-    "public": ["X19", "X20", "X21", "X22"]
+    "secret": ["X23", "X24"]
   },
   "_Numeric.Montgomery.Secp256k1.Curve.inv#_info": {
     "secret": ["X23", "X24", "X25", "X26"]

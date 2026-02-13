@@ -185,8 +185,14 @@ outputNct opts findings = do
     else exitFailure
 
 printNctSummary :: (Text, [NctFinding]) -> IO ()
-printNctSummary (sym, fs) =
+printNctSummary (sym, fs) = do
   TIO.putStrLn $ sym <> ": " <> T.pack (show (length fs))
+  mapM_ printFindingIndented fs
+
+printFindingIndented :: NctFinding -> IO ()
+printFindingIndented f = TIO.putStrLn $
+  "  " <> T.pack (show (nctLine f)) <> ": "
+    <> nctReasonText (nctReason f) <> ": " <> instrText (nctInstr f)
 
 printNctDetail :: (Text, [NctFinding]) -> IO ()
 printNctDetail (sym, fs) = mapM_ (printFinding sym) fs
@@ -201,8 +207,6 @@ nctReasonText r = case r of
   CondBranch     -> "cond-branch"
   IndirectBranch -> "indirect-branch"
   Div            -> "div"
-  MulOp          -> "mul"
-  VarShift       -> "var-shift"
   RegIndexAddr   -> "reg-index"
 
 instrText :: Instr -> Text

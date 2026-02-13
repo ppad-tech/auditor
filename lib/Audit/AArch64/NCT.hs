@@ -33,8 +33,6 @@ data NctReason
   = CondBranch      -- ^ Conditional branch (b.<cond>, cbz, cbnz, tbz, tbnz)
   | IndirectBranch  -- ^ Indirect branch (br, blr)
   | Div             -- ^ Division (udiv, sdiv)
-  | MulOp           -- ^ Multiplication (mul, madd, msub, umulh, smulh)
-  | VarShift        -- ^ Variable shift (lsl, lsr, asr, ror with reg operand)
   | RegIndexAddr    -- ^ Register-indexed memory access
   deriving (Eq, Ord, Show, Generic, NFData)
 
@@ -86,22 +84,9 @@ classifyInstr instr = case instr of
   Br _        -> Just IndirectBranch
   Blr _       -> Just IndirectBranch
 
-  -- Division
+  -- Division (not DIT per ARM docs)
   Udiv _ _ _  -> Just Div
   Sdiv _ _ _  -> Just Div
-
-  -- Multiplication
-  Mul _ _ _   -> Just MulOp
-  Madd _ _ _ _ -> Just MulOp
-  Msub _ _ _ _ -> Just MulOp
-  Umulh _ _ _ -> Just MulOp
-  Smulh _ _ _ -> Just MulOp
-
-  -- Variable shifts (only when shift amount is register)
-  Lsl _ _ op  -> checkVarShiftOp op
-  Lsr _ _ op  -> checkVarShiftOp op
-  Asr _ _ op  -> checkVarShiftOp op
-  Ror _ _ op  -> checkVarShiftOp op
 
   -- Load/store with register index
   Ldr _ addr   -> checkRegIndexAddr addr
@@ -142,14 +127,6 @@ classifyInstr instr = case instr of
   Stlxrb _ _ addr -> checkRegIndexAddr addr
   Stlxrh _ _ addr -> checkRegIndexAddr addr
 
-  _ -> Nothing
-
--- | Check if operand indicates variable shift (register-based).
-checkVarShiftOp :: Operand -> Maybe NctReason
-checkVarShiftOp op = case op of
-  OpReg _         -> Just VarShift
-  OpShiftedReg _ _ -> Just VarShift
-  OpExtendedReg _ _ -> Just VarShift
   _ -> Nothing
 
 -- | Check if address mode uses register indexing.
