@@ -32,7 +32,7 @@ import Data.IntMap.Strict (IntMap)
 import qualified Data.IntMap.Strict as IntMap
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Text (Text, isSuffixOf)
+import Data.Text (Text, isInfixOf, isSuffixOf)
 import GHC.Generics (Generic)
 
 -- | Reason for flagging an instruction as non-constant-time.
@@ -171,10 +171,13 @@ buildLineMap lns = IntMap.fromList [(lineNum l, l) | l <- lns]
 --
 -- * Typeclass dictionary calls: @ldr <reg>, [<base>, #offset]@ followed
 --   by @blr <reg>@ (calling through dictionary)
+--
+-- * RTS calls: @adrp <reg>, _stg_*@ (GHC runtime system symbols)
+--   followed eventually by @blr <reg>@
 isGhcRuntimeFinding :: LineMap -> NctFinding -> Bool
 isGhcRuntimeFinding lineMap f = case nctReason f of
   CondBranch     -> isHeapCheck || isNurseryCheck || isTagCheck || isCafCheck
-  IndirectBranch -> isClosureEntry || isDictCall
+  IndirectBranch -> isClosureEntry || isDictCall || isRtsCall
   _              -> False
   where
     -- Check if conditional branch is a heap check (prev: cmp <r>, x28)
@@ -243,6 +246,19 @@ isGhcRuntimeFinding lineMap f = case nctReason f of
       Ldr r (BaseImm _ off) -> r == reg && off > 0
       _ -> False
 
+    -- Check if blr is calling a GHC RTS function
+    -- Look for adrp <reg>, _stg_* pattern in recent instructions
+    isRtsCall :: Bool
+    isRtsCall = case nctInstr f of
+      Blr reg -> any (isRtsSymbolLoad reg) recentInstrs20
+      _ -> False
+
+    isRtsSymbolLoad :: Reg -> Instr -> Bool
+    isRtsSymbolLoad reg instr = case instr of
+      -- adrp to _stg_* symbol (GHC RTS)
+      Adrp r label -> r == reg && "_stg_" `isInfixOf` label
+      _ -> False
+
     -- Get instruction from preceding line
     prevInstr :: Maybe Instr
     prevInstr = do
@@ -251,9 +267,16 @@ isGhcRuntimeFinding lineMap f = case nctReason f of
 
     -- Get up to 5 recent instructions before finding
     recentInstrs5 :: [Instr]
-    recentInstrs5 =
+    recentInstrs5 = recentInstrs 5
+
+    -- Get up to 20 recent instructions before finding (for RTS calls)
+    recentInstrs20 :: [Instr]
+    recentInstrs20 = recentInstrs 20
+
+    recentInstrs :: Int -> [Instr]
+    recentInstrs n =
       [ instr
-      | offset <- [1..5]
+      | offset <- [1..n]
       , Just ln <- [IntMap.lookup (nctLine f - offset) lineMap]
       , Just instr <- [lineInstr ln]
       ]
