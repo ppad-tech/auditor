@@ -42,6 +42,7 @@ module Audit.AArch64 (
     -- * NCT scanner
   , scanNct
   , scanNctFile
+  , filterGhcRuntime
   , NctReason(..)
   , NctFinding(..)
 
@@ -65,7 +66,8 @@ module Audit.AArch64 (
 
 import Audit.AArch64.CFG
 import Audit.AArch64.Check
-import Audit.AArch64.NCT (NctReason(..), NctFinding(..), scanNct)
+import Audit.AArch64.NCT
+  (NctReason(..), NctFinding(..), scanNct, filterGhcRuntime)
 import Audit.AArch64.Parser
 import Audit.AArch64.Types
   ( Reg, Violation(..), ViolationReason(..), regName
@@ -156,12 +158,22 @@ loadTaintConfig path = do
     Right cfg -> pure (Right cfg)
 
 -- | Scan an assembly file for non-constant-time instructions.
-scanNctFile :: FilePath -> IO (Either Text (Map.Map Text [NctFinding]))
-scanNctFile path = do
+-- When the first argument is True, filters out common GHC runtime patterns
+-- (heap checks, tag checks, closure entry) that are not CT-relevant.
+scanNctFile
+  :: Bool  -- ^ Filter GHC runtime patterns
+  -> FilePath
+  -> IO (Either Text (Map.Map Text [NctFinding]))
+scanNctFile filterGhc path = do
   bs <- BS.readFile path
   case decodeUtf8' bs of
     Left err -> pure (Left (T.pack (show err)))
     Right src ->
       case parseAsm src of
         Left err -> pure (Left (T.pack (showParseError err)))
-        Right lns -> pure (Right (scanNct lns))
+        Right lns ->
+          let findings = scanNct lns
+              filtered = if filterGhc
+                         then filterGhcRuntime lns findings
+                         else findings
+          in  pure (Right filtered)

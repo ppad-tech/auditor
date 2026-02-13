@@ -31,6 +31,7 @@ data Options = Options
   , optDisplayUnknown :: !Bool
   , optScanNct        :: !Bool
   , optNctDetail      :: !Bool
+  , optFilterGhc      :: !Bool
   } deriving (Eq, Show)
 
 optParser :: Parser Options
@@ -79,6 +80,10 @@ optParser = Options
       ( long "nct-detail"
      <> help "Show per-instruction details in NCT scan mode"
       )
+  <*> switch
+      ( long "filter-ghc-runtime"
+     <> help "Filter GHC runtime patterns (heap/tag checks) in NCT scan"
+      )
 
 optInfo :: ParserInfo Options
 optInfo = info (optParser <**> helper)
@@ -102,7 +107,7 @@ main = do
           exitSuccess
     else if optScanNct opts
     then do
-      result <- scanNctFile (optInput opts)
+      result <- scanNctFile (optFilterGhc opts) (optInput opts)
       case result of
         Left err -> do
           TIO.putStrLn $ "Error: " <> err
