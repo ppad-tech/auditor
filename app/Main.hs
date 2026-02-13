@@ -8,17 +8,22 @@ import Audit.AArch64
   , NctReason(..), NctFinding(..), nctLine, nctInstr, nctReason
   , LineMap, isGhcRuntimeFinding
   , SymbolScanResult(..)
+  , buildCallGraph, allSymbols
   , auditFile, auditFileInterProc
   , auditFileWithConfig, auditFileInterProcWithConfig
   , parseFile, regName, loadTaintConfig
   , scanNctFile, scanNctFileForSymbol
   )
+import Audit.AArch64.Parser (parseAsm)
 import Audit.AArch64.Types (Instr)
 import Data.Aeson (encode)
+import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy.Char8 as BL
 import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
+import Data.Text.Encoding (decodeUtf8')
 import qualified Data.Text.IO as TIO
 import Options.Applicative
 import System.Exit (exitFailure, exitSuccess)
@@ -35,6 +40,8 @@ data Options = Options
   , optNctDetail      :: !Bool
   , optShowGhcRuntime :: !Bool
   , optSymbol         :: !(Maybe Text)
+  , optListSymbols    :: !Bool
+  , optSymbolFilter   :: !(Maybe Text)
   } deriving (Eq, Show)
 
 optParser :: Parser Options
@@ -93,6 +100,17 @@ optParser = Options
      <> metavar "SYMBOL"
      <> help "Analyze only this symbol and its callees (NCT scan mode)"
       ))
+  <*> switch
+      ( long "list-symbols"
+     <> short 'l'
+     <> help "List all function symbols in the assembly file"
+      )
+  <*> optional (strOption
+      ( long "filter"
+     <> short 'f'
+     <> metavar "PATTERN"
+     <> help "Filter symbols containing PATTERN (use with --list-symbols)"
+      ))
 
 optInfo :: ParserInfo Options
 optInfo = info (optParser <**> helper)
@@ -104,7 +122,9 @@ optInfo = info (optParser <**> helper)
 main :: IO ()
 main = do
   opts <- execParser optInfo
-  if optParseOnly opts
+  if optListSymbols opts
+    then listSymbols opts
+    else if optParseOnly opts
     then do
       result <- parseFile (optInput opts)
       case result of
@@ -188,6 +208,31 @@ outputText opts ar = do
   if null vs
     then exitSuccess
     else exitFailure
+
+-- | List all function symbols in the assembly file.
+listSymbols :: Options -> IO ()
+listSymbols opts = do
+  bs <- BS.readFile (optInput opts)
+  case decodeUtf8' bs of
+    Left err -> do
+      TIO.putStrLn $ "Error: " <> T.pack (show err)
+      exitFailure
+    Right src ->
+      case parseAsm src of
+        Left _ -> do
+          TIO.putStrLn "Error: parse failed"
+          exitFailure
+        Right lns -> do
+          let cg = buildCallGraph lns
+              syms = Set.toAscList (allSymbols cg)
+              filtered = case optSymbolFilter opts of
+                Nothing -> syms
+                Just pat -> filter (T.isInfixOf pat) syms
+          mapM_ TIO.putStrLn filtered
+          if optQuiet opts
+            then pure ()
+            else TIO.putStrLn $ "\n" <> T.pack (show (length filtered))
+                   <> " symbols"
 
 -- | Output NCT scan results for a specific symbol and its callees.
 outputNctSymbol :: Options -> SymbolScanResult -> IO ()

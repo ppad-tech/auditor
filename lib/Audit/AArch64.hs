@@ -54,6 +54,7 @@ module Audit.AArch64 (
     -- ** Call graph
   , CallGraph
   , buildCallGraph
+  , allSymbols
   , reachableSymbols
   , symbolExists
 
@@ -79,6 +80,7 @@ import Audit.AArch64.CFG hiding (buildCallGraph)
 import Audit.AArch64.CallGraph
   ( CallGraph
   , buildCallGraph
+  , allSymbols
   , reachableSymbols
   , symbolExists
   )

@@ -14,7 +14,8 @@ module Audit.AArch64.CallGraph (
     -- * Call graph
     CallGraph
   , buildCallGraph
-    -- * Reachability
+    -- * Queries
+  , allSymbols
   , reachableSymbols
   , symbolExists
   ) where
@@ -85,6 +86,10 @@ reachableSymbols root cg = case cgVertexFromK cg root of
   Just v  -> Set.fromList
     [sym | v' <- reachable (cgGraph cg) v
          , let (_, sym, _) = cgNodeFromV cg v']
+
+-- | Get all symbols in the call graph.
+allSymbols :: CallGraph -> Set Text
+allSymbols = cgSymbols
 
 -- | Check if a symbol exists in the call graph.
 symbolExists :: Text -> CallGraph -> Bool
