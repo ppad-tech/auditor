@@ -18,7 +18,10 @@ module Audit.AArch64.NCT (
   , NctFinding(..)
     -- * Scanner
   , scanNct
-    -- * Filtering
+    -- * GHC runtime classification
+  , LineMap
+  , buildLineMap
+  , isGhcRuntimeFinding
   , filterGhcRuntime
   ) where
 
@@ -141,9 +144,16 @@ checkRegIndexAddr addr = case addr of
   BaseRegExtend _ _ _ -> Just RegIndexAddr
   _ -> Nothing
 
--- | Filter out GHC runtime patterns from NCT findings.
+-- | Line number to Line map for efficient lookup.
+type LineMap = IntMap Line
+
+-- | Build a line map from parsed lines for O(1) lookup.
+buildLineMap :: [Line] -> LineMap
+buildLineMap lns = IntMap.fromList [(lineNum l, l) | l <- lns]
+
+-- | Check if a finding is a GHC runtime pattern.
 --
--- Recognizes and removes:
+-- Recognizes:
 --
 -- * Heap checks: @cmp <reg>, x28@ followed by conditional branch
 --   (x28 is GHC's heap limit register)
@@ -153,41 +163,29 @@ checkRegIndexAddr addr = case addr of
 --
 -- * Closure entry: @ldr x8, [<reg>]@ followed by @blr x8@
 --   (entering closure via info pointer)
-filterGhcRuntime :: [Line] -> Map Text [NctFinding] -> Map Text [NctFinding]
-filterGhcRuntime lns findings = Map.mapMaybe filterFindings findings
+isGhcRuntimeFinding :: LineMap -> NctFinding -> Bool
+isGhcRuntimeFinding lineMap f = case nctReason f of
+  CondBranch     -> isHeapCheck || isTagCheck
+  IndirectBranch -> isClosureEntry
+  _              -> False
   where
-    -- Build line number -> Line map for O(1) lookup
-    lineMap :: IntMap Line
-    lineMap = IntMap.fromList [(lineNum l, l) | l <- lns]
-
-    filterFindings :: [NctFinding] -> Maybe [NctFinding]
-    filterFindings fs =
-      let fs' = filter (not . isGhcRuntime) fs
-      in  if null fs' then Nothing else Just fs'
-
-    isGhcRuntime :: NctFinding -> Bool
-    isGhcRuntime f = case nctReason f of
-      CondBranch     -> isHeapCheck f || isTagCheck f
-      IndirectBranch -> isClosureEntry f
-      _              -> False
-
     -- Check if conditional branch is a heap check (prev: cmp <r>, x28)
-    isHeapCheck :: NctFinding -> Bool
-    isHeapCheck f = case prevInstr f of
+    isHeapCheck :: Bool
+    isHeapCheck = case prevInstr of
       Just (Cmp _ (OpReg X28)) -> True
       _                        -> False
 
     -- Check if conditional branch is a tag check (prev: tst <r>, #7)
-    isTagCheck :: NctFinding -> Bool
-    isTagCheck f = case prevInstr f of
+    isTagCheck :: Bool
+    isTagCheck = case prevInstr of
       Just (Tst _ (OpImm 7)) -> True
       _                      -> False
 
     -- Check if blr x8 is closure entry (recent: ldr/ldur x8, [...])
     -- Look back up to 3 instructions to account for intervening loads
-    isClosureEntry :: NctFinding -> Bool
-    isClosureEntry f = case nctInstr f of
-      Blr X8 -> any isX8Load (recentInstrs 3 f)
+    isClosureEntry :: Bool
+    isClosureEntry = case nctInstr f of
+      Blr X8 -> any isX8Load recentInstrs
       _      -> False
 
     isX8Load :: Instr -> Bool
@@ -197,16 +195,27 @@ filterGhcRuntime lns findings = Map.mapMaybe filterFindings findings
       _         -> False
 
     -- Get instruction from preceding line
-    prevInstr :: NctFinding -> Maybe Instr
-    prevInstr f = do
+    prevInstr :: Maybe Instr
+    prevInstr = do
       prevLine <- IntMap.lookup (nctLine f - 1) lineMap
       lineInstr prevLine
 
-    -- Get up to n recent instructions before finding
-    recentInstrs :: Int -> NctFinding -> [Instr]
-    recentInstrs n f =
+    -- Get up to 3 recent instructions before finding
+    recentInstrs :: [Instr]
+    recentInstrs =
       [ instr
-      | offset <- [1..n]
+      | offset <- [1..3]
       , Just ln <- [IntMap.lookup (nctLine f - offset) lineMap]
       , Just instr <- [lineInstr ln]
       ]
+
+-- | Filter out GHC runtime patterns from NCT findings.
+filterGhcRuntime :: [Line] -> Map Text [NctFinding] -> Map Text [NctFinding]
+filterGhcRuntime lns findings = Map.mapMaybe filterFindings findings
+  where
+    lineMap = buildLineMap lns
+
+    filterFindings :: [NctFinding] -> Maybe [NctFinding]
+    filterFindings fs =
+      let fs' = filter (not . isGhcRuntimeFinding lineMap) fs
+      in  if null fs' then Nothing else Just fs'

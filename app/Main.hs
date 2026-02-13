@@ -5,7 +5,8 @@ module Main where
 import Audit.AArch64
   ( AuditResult(..), Violation(..), ViolationReason(..)
   , TaintConfig(..)
-  , NctReason(..), NctFinding(..)
+  , NctReason(..), NctFinding(..), nctLine, nctInstr, nctReason
+  , LineMap, isGhcRuntimeFinding
   , auditFile, auditFileInterProc
   , auditFileWithConfig, auditFileInterProcWithConfig
   , parseFile, regName, loadTaintConfig
@@ -31,7 +32,6 @@ data Options = Options
   , optDisplayUnknown :: !Bool
   , optScanNct        :: !Bool
   , optNctDetail      :: !Bool
-  , optFilterGhc      :: !Bool
   } deriving (Eq, Show)
 
 optParser :: Parser Options
@@ -80,10 +80,6 @@ optParser = Options
       ( long "nct-detail"
      <> help "Show per-instruction details in NCT scan mode"
       )
-  <*> switch
-      ( long "filter-ghc-runtime"
-     <> help "Filter GHC runtime patterns (heap/tag checks) in NCT scan"
-      )
 
 optInfo :: ParserInfo Options
 optInfo = info (optParser <**> helper)
@@ -107,13 +103,13 @@ main = do
           exitSuccess
     else if optScanNct opts
     then do
-      result <- scanNctFile (optFilterGhc opts) (optInput opts)
+      result <- scanNctFile (optInput opts)
       case result of
         Left err -> do
           TIO.putStrLn $ "Error: " <> err
           exitFailure
-        Right findings ->
-          outputNct opts findings
+        Right (lineMap, findings) ->
+          outputNct opts lineMap findings
     else do
       -- Load taint config if provided
       mcfg <- case optTaintConfig opts of
@@ -172,40 +168,54 @@ outputText opts ar = do
     else exitFailure
 
 -- | Output NCT scan results.
-outputNct :: Options -> Map.Map Text [NctFinding] -> IO ()
-outputNct opts findings = do
+outputNct :: Options -> LineMap -> Map.Map Text [NctFinding] -> IO ()
+outputNct opts lineMap findings = do
   let syms = Map.toList findings
-      total = sum (map (length . snd) syms)
+      -- Count only non-GHC-runtime findings
+      countReal = length . filter (not . isGhcRuntimeFinding lineMap)
+      realCounts = map (countReal . snd) syms
+      total = sum realCounts
+      -- Filter to functions with real findings for the count
+      realFuncs = length (filter (> 0) realCounts)
   if optNctDetail opts
-    then mapM_ printNctDetail syms
-    else mapM_ printNctSummary syms
+    then mapM_ (printNctDetail lineMap) syms
+    else mapM_ (printNctSummary lineMap) syms
   if optQuiet opts
     then pure ()
     else do
       TIO.putStrLn ""
-      TIO.putStrLn $ "Functions scanned: " <> T.pack (show (length syms))
+      TIO.putStrLn $ "Functions scanned: " <> T.pack (show realFuncs)
       TIO.putStrLn $ "NCT findings:      " <> T.pack (show total)
   if total == 0
     then exitSuccess
     else exitFailure
 
-printNctSummary :: (Text, [NctFinding]) -> IO ()
-printNctSummary (sym, fs) = do
-  TIO.putStrLn $ sym <> ": " <> T.pack (show (length fs))
-  mapM_ printFindingIndented fs
+printNctSummary :: LineMap -> (Text, [NctFinding]) -> IO ()
+printNctSummary lineMap (sym, fs) = do
+  let realCount = length (filter (not . isGhcRuntimeFinding lineMap) fs)
+  TIO.putStrLn $ sym <> ": " <> T.pack (show realCount)
+  mapM_ (printFindingIndented lineMap) fs
 
-printFindingIndented :: NctFinding -> IO ()
-printFindingIndented f = TIO.putStrLn $
-  "  " <> T.pack (show (nctLine f)) <> ": "
-    <> nctReasonText (nctReason f) <> ": " <> instrText (nctInstr f)
+printFindingIndented :: LineMap -> NctFinding -> IO ()
+printFindingIndented lineMap f =
+  let isGhc = isGhcRuntimeFinding lineMap f
+      content = T.pack (show (nctLine f)) <> ": "
+             <> nctReasonText (nctReason f) <> ": " <> instrText (nctInstr f)
+      line = if isGhc
+             then "  (" <> content <> ")"
+             else "  " <> content
+  in  TIO.putStrLn line
 
-printNctDetail :: (Text, [NctFinding]) -> IO ()
-printNctDetail (sym, fs) = mapM_ (printFinding sym) fs
+printNctDetail :: LineMap -> (Text, [NctFinding]) -> IO ()
+printNctDetail lineMap (sym, fs) = mapM_ (printFinding lineMap sym) fs
 
-printFinding :: Text -> NctFinding -> IO ()
-printFinding sym f = TIO.putStrLn $
-  sym <> ":" <> T.pack (show (nctLine f)) <> ": "
-    <> nctReasonText (nctReason f) <> ": " <> instrText (nctInstr f)
+printFinding :: LineMap -> Text -> NctFinding -> IO ()
+printFinding lineMap sym f =
+  let isGhc = isGhcRuntimeFinding lineMap f
+      content = sym <> ":" <> T.pack (show (nctLine f)) <> ": "
+             <> nctReasonText (nctReason f) <> ": " <> instrText (nctInstr f)
+      line = if isGhc then "(" <> content <> ")" else content
+  in  TIO.putStrLn line
 
 nctReasonText :: NctReason -> Text
 nctReasonText r = case r of
