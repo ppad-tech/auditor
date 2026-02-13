@@ -173,18 +173,17 @@ outputNct opts lineMap findings = do
   let syms = Map.toList findings
       -- Count only non-GHC-runtime findings
       countReal = length . filter (not . isGhcRuntimeFinding lineMap)
-      realCounts = map (countReal . snd) syms
-      total = sum realCounts
-      -- Filter to functions with real findings for the count
-      realFuncs = length (filter (> 0) realCounts)
+      -- Filter to symbols with at least one real finding
+      realSyms = filter ((> 0) . countReal . snd) syms
+      total = sum (map (countReal . snd) realSyms)
   if optNctDetail opts
-    then mapM_ (printNctDetail lineMap) syms
-    else mapM_ (printNctSummary lineMap) syms
+    then mapM_ (printNctDetail lineMap) realSyms
+    else mapM_ (printNctSummary lineMap) realSyms
   if optQuiet opts
     then pure ()
     else do
       TIO.putStrLn ""
-      TIO.putStrLn $ "Functions scanned: " <> T.pack (show realFuncs)
+      TIO.putStrLn $ "Functions scanned: " <> T.pack (show (length realSyms))
       TIO.putStrLn $ "NCT findings:      " <> T.pack (show total)
   if total == 0
     then exitSuccess
