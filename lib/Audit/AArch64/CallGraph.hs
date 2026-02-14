@@ -24,6 +24,7 @@ module Audit.AArch64.CallGraph (
 import Audit.AArch64.CFG (isFunctionLabel)
 import Audit.AArch64.Types (Instr(..), Line(..))
 import Data.Graph (Graph, Vertex, graphFromEdges, reachable, transposeG)
+import Data.List (foldl')
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Set (Set)
@@ -51,7 +52,7 @@ buildCallGraph lns = CallGraph graph nodeFromV vertexFromK allSyms
     -- Build map from symbol to its instructions.
     -- State: (current symbol, accumulated map)
     symInstrs :: Map Text [Instr]
-    symInstrs = snd $ foldl step ("<unknown>", Map.empty) lns
+    symInstrs = snd $ foldl' step ("<unknown>", Map.empty) lns
       where
         step (curSym, acc) ln =
           let -- Update current symbol when we see a function label

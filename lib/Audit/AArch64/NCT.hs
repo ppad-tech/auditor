@@ -29,6 +29,7 @@ import Audit.AArch64.CFG (isFunctionLabel)
 import Audit.AArch64.Types
 import Control.DeepSeq (NFData)
 import Data.IntMap.Strict (IntMap)
+import Data.List (foldl')
 import qualified Data.IntMap.Strict as IntMap
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -53,7 +54,7 @@ data NctFinding = NctFinding
 -- | Scan parsed lines for non-constant-time instructions.
 -- Returns findings grouped by function symbol.
 scanNct :: [Line] -> Map Text [NctFinding]
-scanNct = finalize . foldl step (unknownSym, Map.empty)
+scanNct = finalize . foldl' step (unknownSym, Map.empty)
   where
     unknownSym = "<unknown>"
 

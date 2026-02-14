@@ -32,6 +32,7 @@ module Audit.AArch64.CFG (
 
 import Audit.AArch64.Types
 import Control.DeepSeq (NFData)
+import Data.List (foldl')
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Primitive.Array (Array)
@@ -127,7 +128,7 @@ hasFallthroughInstr (Just instr) = case instr of
 
 -- | Build function blocks map in a single pass over blocks.
 buildFuncBlocksOnce :: [BasicBlock] -> Map Text [Int]
-buildFuncBlocksOnce bbs = finalize $ foldl step (Nothing, Map.empty) indexed
+buildFuncBlocksOnce bbs = finalize $ foldl' step (Nothing, Map.empty) indexed
   where
     nBlocks = length bbs
     indexed = zip [0..] bbs
