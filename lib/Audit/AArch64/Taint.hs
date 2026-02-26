@@ -988,7 +988,11 @@ joinTaintState a b = TaintState
   , tsHeapProv        = joinProvenance (tsHeapProv a) (tsHeapProv b)
   , tsHeapKind        = joinKind (tsHeapKind a) (tsHeapKind b)
   , tsHeapSlots       = Map.unionWith joinSlot (tsHeapSlots a) (tsHeapSlots b)
-  , tsAssumeStgPublic = tsAssumeStgPublic a  -- Config flag, should be same in both
+  , tsAssumeStgPublic =
+      let l = tsAssumeStgPublic a
+          r = tsAssumeStgPublic b
+      in  if l == r then l
+          else error "joinTaintState: mismatched tsAssumeStgPublic flags"
   }
   where
     joinSlot (t1, p1, k1) (t2, p2, k2) =
