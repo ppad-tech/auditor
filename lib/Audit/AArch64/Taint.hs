@@ -618,8 +618,13 @@ isPublicPointer r st =
 
 -- | Check if a register is a pointer to secret data.
 -- Loads through such pointers produce Secret values.
+-- Requires the register to be a Public pointer with ProvSecretData provenance.
+-- If arithmetic mutates it to a scalar, it's no longer a valid secret pointer.
 isSecretDataPointer :: Reg -> TaintState -> Bool
-isSecretDataPointer r st = getProvenance r st == ProvSecretData
+isSecretDataPointer r st =
+  getTaint r st == Public &&
+  getKind r st == KindPtr &&
+  getProvenance r st == ProvSecretData
 
 -- | Set a heap slot for a (base, offset) pair.
 setHeapSlot :: Reg -> Int -> Taint -> Provenance -> RegKind -> TaintState
@@ -845,6 +850,16 @@ loadFromStack dst addr st = case addr of
   BaseImm base imm
     | isPublicPointer base st ->
         setTaintLoadHeapSlot dst base (fromInteger imm) st
+  -- Secret data pointer with register offset: [base, xM] variants
+  BaseReg base _idx
+    | isSecretDataPointer base st ->
+        setTaintProvKind dst Secret ProvUnknown KindScalar st
+  BaseRegShift base _idx _shift
+    | isSecretDataPointer base st ->
+        setTaintProvKind dst Secret ProvUnknown KindScalar st
+  BaseRegExtend base _idx _ext
+    | isSecretDataPointer base st ->
+        setTaintProvKind dst Secret ProvUnknown KindScalar st
   -- Other loads: read from coarse heap bucket
   _ -> setTaintLoadHeap dst st
 
