@@ -44,7 +44,8 @@ data Options = Options
   , optZSymbol        :: !(Maybe Text)
   , optListSymbols    :: !Bool
   , optSymbolFilter   :: !(Maybe Text)
-  , optCallers        :: !Bool
+  , optCallers          :: !Bool
+  , optAssumeStgPrivate :: !Bool
   } deriving (Eq, Show)
 
 optParser :: Parser Options
@@ -126,6 +127,10 @@ optParser = Options
      <> short 'c'
      <> help "Show callers instead of callees (use with --symbol)"
       )
+  <*> switch
+      ( long "assume-stg-private"
+     <> help "Treat untracked STG stack slots as private (default: public)"
+      )
 
 optInfo :: ParserInfo Options
 optInfo = info (optParser <**> helper)
@@ -185,8 +190,11 @@ main = do
         Left err -> do
           TIO.putStrLn $ "Error loading taint config: " <> err
           exitFailure
-        Right cfg -> do
-          let auditor = selectAuditor opts' cfg
+        Right baseCfg -> do
+          -- Apply CLI flag for STG assumption (--assume-stg-private overrides)
+          let assumeStg = not (optAssumeStgPrivate opts')
+              cfg = baseCfg { tcAssumeStgPublic = assumeStg }
+              auditor = selectAuditor opts' cfg
           result <- auditor (optInput opts')
           case result of
             Left err -> do
@@ -197,15 +205,17 @@ main = do
                 then outputJson opts' ar
                 else outputText opts' ar
   where
-    emptyConfig = TaintConfig Map.empty
+    emptyConfig = TaintConfig Map.empty True
 
     selectAuditor opts cfg
-      | hasConfig && optInterProc opts = auditFileInterProcWithConfig cfg
-      | hasConfig                      = auditFileWithConfig cfg
-      | optInterProc opts              = auditFileInterProc
-      | otherwise                      = auditFile
+      | needsConfig && optInterProc opts = auditFileInterProcWithConfig cfg
+      | needsConfig                      = auditFileWithConfig cfg
+      | optInterProc opts                = auditFileInterProc
+      | otherwise                        = auditFile
       where
-        hasConfig = not (Map.null (tcPolicies cfg))
+        -- Use config path if we have policies OR non-default STG assumption
+        needsConfig = not (Map.null (tcPolicies cfg))
+                   || not (tcAssumeStgPublic cfg)
 
 outputJson :: Options -> AuditResult -> IO ()
 outputJson opts ar =

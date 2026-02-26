@@ -15,8 +15,9 @@
 -- secret-derived values are flagged when used in memory addressing.
 
 module Audit.AArch64.Taint (
-    TaintState
+    TaintState(..)
   , initTaintState
+  , initTaintStateWith
   , analyzeLine
   , analyzeBlock
   , getTaint
@@ -95,6 +96,8 @@ data TaintState = TaintState
     -- ^ Coarse heap kind bucket
   , tsHeapSlots   :: !(Map (Reg, Int) (Taint, Provenance, RegKind))
     -- ^ Refined heap slots keyed by (base register, offset)
+  , tsAssumeStgPublic :: !Bool
+    -- ^ Assume untracked STG stack slots are public pointers
   } deriving (Eq, Show)
 
 -- | GHC 9.10.3 AArch64 public root registers.
@@ -123,41 +126,53 @@ publicRoots =
   ]
 
 -- | Empty taint state (no known taints).
+-- Assumes STG stack slots are public by default.
 emptyTaintState :: TaintState
-emptyTaintState = TaintState
-  { tsRegs         = Map.empty
-  , tsStack        = IM.empty
-  , tsProv         = Map.empty
-  , tsStackProv    = IM.empty
-  , tsKind         = Map.empty
-  , tsStackKind    = IM.empty
-  , tsStgStack     = IM.empty
-  , tsStgStackProv = IM.empty
-  , tsStgStackKind = IM.empty
-  , tsHeapTaint    = Unknown
-  , tsHeapProv     = ProvUnknown
-  , tsHeapKind     = KindUnknown
-  , tsHeapSlots    = Map.empty
+emptyTaintState = emptyTaintStateWith True
+
+-- | Empty taint state with configurable STG assumption.
+emptyTaintStateWith :: Bool -> TaintState
+emptyTaintStateWith assumeStgPublic = TaintState
+  { tsRegs            = Map.empty
+  , tsStack           = IM.empty
+  , tsProv            = Map.empty
+  , tsStackProv       = IM.empty
+  , tsKind            = Map.empty
+  , tsStackKind       = IM.empty
+  , tsStgStack        = IM.empty
+  , tsStgStackProv    = IM.empty
+  , tsStgStackKind    = IM.empty
+  , tsHeapTaint       = Unknown
+  , tsHeapProv        = ProvUnknown
+  , tsHeapKind        = KindUnknown
+  , tsHeapSlots       = Map.empty
+  , tsAssumeStgPublic = assumeStgPublic
   }
 
 -- | Initial taint state with public roots marked.
 -- Public roots are marked as Ptr kind (they are pointers).
 -- Heap bucket starts Unknown (conservative for untracked memory).
+-- Assumes STG stack slots are public by default.
 initTaintState :: TaintState
-initTaintState = TaintState
-  { tsRegs         = Map.fromList [(r, Public) | r <- publicRoots]
-  , tsStack        = IM.empty
-  , tsProv         = Map.fromList [(r, ProvPublic) | r <- publicRoots]
-  , tsStackProv    = IM.empty
-  , tsKind         = Map.fromList [(r, KindPtr) | r <- publicRoots]
-  , tsStackKind    = IM.empty
-  , tsStgStack     = IM.empty
-  , tsStgStackProv = IM.empty
-  , tsStgStackKind = IM.empty
-  , tsHeapTaint    = Unknown
-  , tsHeapProv     = ProvUnknown
-  , tsHeapKind     = KindUnknown
-  , tsHeapSlots    = Map.empty
+initTaintState = initTaintStateWith True
+
+-- | Initial taint state with configurable STG assumption.
+initTaintStateWith :: Bool -> TaintState
+initTaintStateWith assumeStgPublic = TaintState
+  { tsRegs            = Map.fromList [(r, Public) | r <- publicRoots]
+  , tsStack           = IM.empty
+  , tsProv            = Map.fromList [(r, ProvPublic) | r <- publicRoots]
+  , tsStackProv       = IM.empty
+  , tsKind            = Map.fromList [(r, KindPtr) | r <- publicRoots]
+  , tsStackKind       = IM.empty
+  , tsStgStack        = IM.empty
+  , tsStgStackProv    = IM.empty
+  , tsStgStackKind    = IM.empty
+  , tsHeapTaint       = Unknown
+  , tsHeapProv        = ProvUnknown
+  , tsHeapKind        = KindUnknown
+  , tsHeapSlots       = Map.empty
+  , tsAssumeStgPublic = assumeStgPublic
   }
 
 -- | Seed argument registers and STG stack slots according to policy.
@@ -605,15 +620,21 @@ getHeapSlot :: Reg -> Int -> TaintState -> Maybe (Taint, Provenance, RegKind)
 getHeapSlot base off st = Map.lookup (base, off) (tsHeapSlots st)
 
 -- | Set taint for a loaded value from a known STG stack slot.
--- If we have tracked taint/provenance/kind at this offset, use it; else Unknown.
+-- If we have tracked taint/provenance/kind at this offset, use it.
+-- Otherwise, use the STG assumption: if tsAssumeStgPublic is True,
+-- untracked slots default to Public/ProvPublic/KindPtr (closure pointers);
+-- if False, they default to Unknown/ProvUnknown/KindUnknown.
 -- Public roots always get Public/ProvPublic/KindPtr.
 setTaintLoadStgStack :: Reg -> Int -> TaintState -> TaintState
 setTaintLoadStgStack dst offset st
   | isPublicRoot dst = setTaintProvKind dst Public ProvPublic KindPtr st
   | otherwise =
-      let taint = IM.findWithDefault Unknown offset (tsStgStack st)
-          prov  = IM.findWithDefault ProvUnknown offset (tsStgStackProv st)
-          kind  = IM.findWithDefault KindUnknown offset (tsStgStackKind st)
+      let (defT, defP, defK) = if tsAssumeStgPublic st
+            then (Public, ProvPublic, KindPtr)
+            else (Unknown, ProvUnknown, KindUnknown)
+          taint = IM.findWithDefault defT offset (tsStgStack st)
+          prov  = IM.findWithDefault defP offset (tsStgStackProv st)
+          kind  = IM.findWithDefault defK offset (tsStgStackKind st)
       in  setTaintProvKind dst taint prov kind st
   where
     isPublicRoot r = r `elem` publicRoots
@@ -953,20 +974,21 @@ invalidateCallerSaved st = st
 -- Stack slots (SP and STG), provenance, kinds, and heap bucket are also joined.
 joinTaintState :: TaintState -> TaintState -> TaintState
 joinTaintState a b = TaintState
-  { tsRegs         = Map.unionWith joinTaint (tsRegs a) (tsRegs b)
-  , tsStack        = IM.unionWith joinTaint (tsStack a) (tsStack b)
-  , tsProv         = Map.unionWith joinProvenance (tsProv a) (tsProv b)
-  , tsStackProv    = IM.unionWith joinProvenance (tsStackProv a) (tsStackProv b)
-  , tsKind         = Map.unionWith joinKind (tsKind a) (tsKind b)
-  , tsStackKind    = IM.unionWith joinKind (tsStackKind a) (tsStackKind b)
-  , tsStgStack     = IM.unionWith joinTaint (tsStgStack a) (tsStgStack b)
-  , tsStgStackProv = IM.unionWith joinProvenance (tsStgStackProv a)
-                       (tsStgStackProv b)
-  , tsStgStackKind = IM.unionWith joinKind (tsStgStackKind a) (tsStgStackKind b)
-  , tsHeapTaint    = joinTaint (tsHeapTaint a) (tsHeapTaint b)
-  , tsHeapProv     = joinProvenance (tsHeapProv a) (tsHeapProv b)
-  , tsHeapKind     = joinKind (tsHeapKind a) (tsHeapKind b)
-  , tsHeapSlots    = Map.unionWith joinSlot (tsHeapSlots a) (tsHeapSlots b)
+  { tsRegs            = Map.unionWith joinTaint (tsRegs a) (tsRegs b)
+  , tsStack           = IM.unionWith joinTaint (tsStack a) (tsStack b)
+  , tsProv            = Map.unionWith joinProvenance (tsProv a) (tsProv b)
+  , tsStackProv       = IM.unionWith joinProvenance (tsStackProv a) (tsStackProv b)
+  , tsKind            = Map.unionWith joinKind (tsKind a) (tsKind b)
+  , tsStackKind       = IM.unionWith joinKind (tsStackKind a) (tsStackKind b)
+  , tsStgStack        = IM.unionWith joinTaint (tsStgStack a) (tsStgStack b)
+  , tsStgStackProv    = IM.unionWith joinProvenance (tsStgStackProv a)
+                          (tsStgStackProv b)
+  , tsStgStackKind    = IM.unionWith joinKind (tsStgStackKind a) (tsStgStackKind b)
+  , tsHeapTaint       = joinTaint (tsHeapTaint a) (tsHeapTaint b)
+  , tsHeapProv        = joinProvenance (tsHeapProv a) (tsHeapProv b)
+  , tsHeapKind        = joinKind (tsHeapKind a) (tsHeapKind b)
+  , tsHeapSlots       = Map.unionWith joinSlot (tsHeapSlots a) (tsHeapSlots b)
+  , tsAssumeStgPublic = tsAssumeStgPublic a  -- Config flag, should be same in both
   }
   where
     joinSlot (t1, p1, k1) (t2, p2, k2) =
@@ -1024,20 +1046,25 @@ newtype FuncSummary = FuncSummary { summaryState :: TaintState }
 
 -- | Initial conservative summary: all caller-saved are Unknown.
 initSummary :: FuncSummary
-initSummary = FuncSummary $ TaintState
-  { tsRegs         = Map.fromList [ (r, Unknown) | r <- callerSavedRegs ]
-  , tsStack        = IM.empty
-  , tsProv         = Map.fromList [ (r, ProvUnknown) | r <- callerSavedRegs ]
-  , tsStackProv    = IM.empty
-  , tsKind         = Map.fromList [ (r, KindUnknown) | r <- callerSavedRegs ]
-  , tsStackKind    = IM.empty
-  , tsStgStack     = IM.empty
-  , tsStgStackProv = IM.empty
-  , tsStgStackKind = IM.empty
-  , tsHeapTaint    = Unknown
-  , tsHeapProv     = ProvUnknown
-  , tsHeapKind     = KindUnknown
-  , tsHeapSlots    = Map.empty
+initSummary = initSummaryWith True
+
+-- | Initial summary with configurable STG assumption.
+initSummaryWith :: Bool -> FuncSummary
+initSummaryWith assumeStgPublic = FuncSummary $ TaintState
+  { tsRegs            = Map.fromList [ (r, Unknown) | r <- callerSavedRegs ]
+  , tsStack           = IM.empty
+  , tsProv            = Map.fromList [ (r, ProvUnknown) | r <- callerSavedRegs ]
+  , tsStackProv       = IM.empty
+  , tsKind            = Map.fromList [ (r, KindUnknown) | r <- callerSavedRegs ]
+  , tsStackKind       = IM.empty
+  , tsStgStack        = IM.empty
+  , tsStgStackProv    = IM.empty
+  , tsStgStackKind    = IM.empty
+  , tsHeapTaint       = Unknown
+  , tsHeapProv        = ProvUnknown
+  , tsHeapKind        = KindUnknown
+  , tsHeapSlots       = Map.empty
+  , tsAssumeStgPublic = assumeStgPublic
   }
 
 -- | Caller-saved registers per AArch64 ABI.
@@ -1187,12 +1214,16 @@ runInterProc cfg = go initSummaries (Set.fromList funcs)
 
 -- | Run forward dataflow with taint config.
 -- Entry states are seeded according to function-specific policies.
+-- Uses tcAssumeStgPublic from config for STG stack assumption.
 runDataflowWithConfig :: TaintConfig -> CFG -> IntMap TaintState
 runDataflowWithConfig tcfg cfg
   | nBlocks == 0 = IM.empty
   | otherwise = go initWorklist initIn IM.empty
   where
     nBlocks = cfgBlockCount cfg
+    assumeStg = tcAssumeStgPublic tcfg
+    baseState = initTaintStateWith assumeStg
+    emptyState = emptyTaintStateWith assumeStg
 
     -- Build a map from block index to entry taint state
     -- Entry blocks of functions get their policy applied
@@ -1202,17 +1233,16 @@ runDataflowWithConfig tcfg cfg
       ]
 
     entryState idx bb =
-      let base = initTaintState
-      in  case bbLabel bb of
-            Nothing -> base
-            Just lbl ->
-              -- Check if this block is a function entry
-              case functionBlocks cfg lbl of
-                (entry:_) | entry == idx ->
-                  case Map.lookup lbl (tcPolicies tcfg) of
-                    Nothing -> base
-                    Just policy -> seedArgs policy base
-                _ -> base
+      case bbLabel bb of
+        Nothing -> baseState
+        Just lbl ->
+          -- Check if this block is a function entry
+          case functionBlocks cfg lbl of
+            (entry:_) | entry == idx ->
+              case Map.lookup lbl (tcPolicies tcfg) of
+                Nothing -> baseState
+                Just policy -> seedArgs policy baseState
+            _ -> baseState
 
     initWorklist = IS.fromList [0..nBlocks-1]
 
@@ -1221,7 +1251,7 @@ runDataflowWithConfig tcfg cfg
       | otherwise =
           let (idx, worklist') = IS.deleteFindMin worklist
               bb = indexBlock cfg idx
-              inState = IM.findWithDefault initTaintState idx inStates
+              inState = IM.findWithDefault baseState idx inStates
               outState = analyzeBlock (bbLines bb) inState
               oldOut = IM.lookup idx outStates
               changed = oldOut /= Just outState
@@ -1234,7 +1264,7 @@ runDataflowWithConfig tcfg cfg
 
     propagate [] _ wl ins = (wl, ins)
     propagate (s:ss) out wl ins =
-      let oldIn = IM.findWithDefault emptyTaintState s ins
+      let oldIn = IM.findWithDefault emptyState s ins
           newIn = joinTaintState oldIn out
           ins' = IM.insert s newIn ins
           wl' = if oldIn /= newIn then IS.insert s wl else wl
@@ -1242,11 +1272,14 @@ runDataflowWithConfig tcfg cfg
 
 -- | Run inter-procedural analysis with taint config.
 -- Precomputes caches for function blocks and callers.
+-- Uses tcAssumeStgPublic from config for STG stack assumption.
 runInterProcWithConfig :: TaintConfig -> CFG -> Map Text FuncSummary
 runInterProcWithConfig tcfg cfg = go initSummaries (Set.fromList funcs)
   where
     funcs = functionLabels cfg
-    initSummaries = Map.fromList [(f, initSummary) | f <- funcs]
+    assumeStg = tcAssumeStgPublic tcfg
+    baseSummary = initSummaryWith assumeStg
+    initSummaries = Map.fromList [(f, baseSummary) | f <- funcs]
 
     -- Precompute caches once
     funcBlocksCache = buildFunctionBlocksMap cfg
@@ -1263,7 +1296,7 @@ runInterProcWithConfig tcfg cfg = go initSummaries (Set.fromList funcs)
               outState = runFunctionDataflowWithConfig tcfg cfg func
                            blockIdxs summaries
               newSumm = FuncSummary outState
-              oldSumm = Map.findWithDefault initSummary func summaries
+              oldSumm = Map.findWithDefault baseSummary func summaries
               changed = newSumm /= oldSumm
               summaries' = Map.insert func newSumm summaries
               callers = lookupCallers func
@@ -1273,11 +1306,13 @@ runInterProcWithConfig tcfg cfg = go initSummaries (Set.fromList funcs)
           in  go summaries' worklist''
 
 -- | Run function dataflow with config-based entry seeding.
+-- Uses tcAssumeStgPublic from config for STG stack assumption.
 runFunctionDataflowWithConfig :: TaintConfig -> CFG -> Text -> [Int]
                               -> Map Text FuncSummary -> TaintState
 runFunctionDataflowWithConfig tcfg cfg funcName blockIndices summaries =
-  let -- Seed entry state with function policy
-      baseEntry = initTaintState
+  let assumeStg = tcAssumeStgPublic tcfg
+      -- Seed entry state with function policy
+      baseEntry = initTaintStateWith assumeStg
       entryState = case Map.lookup funcName (tcPolicies tcfg) of
         Nothing -> baseEntry
         Just policy -> seedArgs policy baseEntry
@@ -1290,10 +1325,11 @@ runFunctionDataflowWithConfig tcfg cfg funcName blockIndices summaries =
         , endsWithRet bb
         ]
   in  case returnOuts of
-        []     -> initTaintState
+        []     -> baseEntry
         (o:os) -> foldl' joinTaintState o os
 
 -- | Run function blocks with a custom entry state.
+-- Inherits STG assumption from entryState.
 runFunctionBlocksWithEntry :: CFG -> [Int] -> Map Text FuncSummary
                            -> TaintState -> IntMap TaintState
 runFunctionBlocksWithEntry _ [] _ _ = IM.empty
@@ -1301,6 +1337,7 @@ runFunctionBlocksWithEntry cfg (entryIdx:rest) summaries entryState =
   go initWorklist initIn IM.empty
   where
     blockSet = IS.fromList (entryIdx:rest)
+    emptyState = emptyTaintStateWith (tsAssumeStgPublic entryState)
 
     initIn = IM.singleton entryIdx entryState
     initWorklist = IS.singleton entryIdx
@@ -1323,7 +1360,7 @@ runFunctionBlocksWithEntry cfg (entryIdx:rest) summaries entryState =
 
     propagate [] _ wl ins = (wl, ins)
     propagate (s:ss) out wl ins =
-      let oldIn = IM.findWithDefault emptyTaintState s ins
+      let oldIn = IM.findWithDefault emptyState s ins
           newIn = joinTaintState oldIn out
           ins' = IM.insert s newIn ins
           wl' = if oldIn /= newIn then IS.insert s wl else wl

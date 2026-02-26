@@ -219,7 +219,8 @@ taintTests = testGroup "Taint" [
       assertEqual "result is unknown" Unknown (getTaint X0 st')
 
   , testCase "load makes unknown" $ do
-      let st = initTaintState
+      -- Use initTaintStateWith False to test without STG-public assumption
+      let st = initTaintStateWith False
           l = Line 1 Nothing (Just (Ldr X0 (BaseImm X20 0)))
           st' = analyzeLine l st
       assertEqual "loaded value is unknown" Unknown (getTaint X0 st')
@@ -259,8 +260,8 @@ auditTests = testGroup "Audit" [
   , testCase "bad: secret-derived index" $ do
       let src = T.unlines
             [ "foo:"
-            , "  ldr x0, [x20]"      -- x0 = unknown (loaded value)
-            , "  ldr x1, [x21, x0]"  -- x0 as index -> violation
+            , "  ldr x0, [x21]"      -- x0 = unknown (loaded from heap)
+            , "  ldr x1, [x20, x0]"  -- x0 as index -> violation
             , "  ret"
             ]
       case audit "test" src of
@@ -300,10 +301,10 @@ auditTests = testGroup "Audit" [
         Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
 
   , testCase "bad: cross-block unknown taint" $ do
-      -- x8 is loaded (unknown) in block A, used as base in block B
+      -- x8 is loaded from heap (unknown) in block A, used as base in block B
       let src = T.unlines
             [ "blockA:"
-            , "  ldr x8, [x20]"  -- x8 becomes unknown
+            , "  ldr x8, [x21]"  -- x8 becomes unknown (from heap)
             , "  cbz x0, blockB"
             , "blockB:"
             , "  ldr x1, [x8]"  -- x8 as base should trigger violation
@@ -394,7 +395,7 @@ auditTests = testGroup "Audit" [
       -- Unknown value stored to stack, then reloaded, should stay unknown
       let src = T.unlines
             [ "foo:"
-            , "  ldr x8, [x20]"         -- x8 = unknown (loaded from heap)
+            , "  ldr x8, [x21]"         -- x8 = unknown (loaded from heap)
             , "  str x8, [sp, #16]"     -- Store unknown to stack slot
             , "  ldr x9, [sp, #16]"     -- Reload the unknown value
             , "  ldr x0, [x9]"          -- Use as base - violation!
@@ -430,7 +431,7 @@ auditTests = testGroup "Audit" [
       -- even with public provenance, should not be usable as base
       let src = T.unlines
             [ "foo:"
-            , "  ldr x8, [x20]"          -- x8 = Unknown, ProvUnknown, KindScalar
+            , "  ldr x8, [x21]"          -- x8 = Unknown, ProvUnknown (from heap)
             , "  add x8, x20, x8"        -- x8 = Unknown, ProvPublic, KindScalar
             , "  str x8, [sp, #16]"      -- Spill scalar to stack
             , "  ldr x9, [sp, #16]"      -- Reload: Unknown, ProvPublic, KindScalar
@@ -466,7 +467,7 @@ auditTests = testGroup "Audit" [
       -- Unknown value stored to STG stack, then reloaded, stays unknown
       let src = T.unlines
             [ "foo:"
-            , "  ldr x8, [x20]"          -- x8 = unknown (loaded from STG stack)
+            , "  ldr x8, [x21]"          -- x8 = unknown (loaded from heap)
             , "  str x8, [x20, #16]"     -- Store unknown to STG stack slot
             , "  ldr x9, [x20, #16]"     -- Reload the unknown value
             , "  ldr x0, [x9]"           -- Use as base - violation!
@@ -535,8 +536,8 @@ auditTests = testGroup "Audit" [
             , "  ldr x1, [x20, x9]"    -- Use loaded value as index -> violation
             , "  ret"
             ]
-          cfg = TaintConfig $ Map.singleton "_foo"
-                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty Set.empty)
+          cfg = TaintConfig (Map.singleton "_foo"
+                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty Set.empty)) True
       case auditWithConfig cfg "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> do
@@ -559,8 +560,8 @@ auditTests = testGroup "Audit" [
             , "  ldr x1, [x20, x9]"     -- Use as index -> violation
             , "  ret"
             ]
-          cfg = TaintConfig $ Map.singleton "_foo"
-                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty Set.empty)
+          cfg = TaintConfig (Map.singleton "_foo"
+                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty Set.empty)) True
       case auditWithConfig cfg "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> do
@@ -584,8 +585,8 @@ auditTests = testGroup "Audit" [
             , "  ldr x10, [x9]"         -- Use as base - should be safe
             , "  ret"
             ]
-          cfg = TaintConfig $ Map.singleton "_foo"
-                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty Set.empty)
+          cfg = TaintConfig (Map.singleton "_foo"
+                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty Set.empty)) True
       case auditWithConfig cfg "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
@@ -602,8 +603,8 @@ auditTests = testGroup "Audit" [
             , "  ldr x10, [x20, x9]"    -- Use as index -> violation
             , "  ret"
             ]
-          cfg = TaintConfig $ Map.singleton "_foo"
-                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty Set.empty)
+          cfg = TaintConfig (Map.singleton "_foo"
+                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty Set.empty)) True
       case auditWithConfig cfg "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> do
@@ -624,8 +625,8 @@ auditTests = testGroup "Audit" [
             , "  ldr x10, [x20, x9]"    -- Use as index -> violation
             , "  ret"
             ]
-          cfg = TaintConfig $ Map.singleton "_foo"
-                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty Set.empty)
+          cfg = TaintConfig (Map.singleton "_foo"
+                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty Set.empty)) True
       case auditWithConfig cfg "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> do
@@ -723,7 +724,7 @@ interprocTests = testGroup "InterProc" [
       -- callee loads into x0; caller uses x0 after call
       let src = T.unlines
             [ "_callee:"
-            , "  ldr x0, [x20]"  -- x0 = unknown (loaded)
+            , "  ldr x0, [x21]"  -- x0 = unknown (loaded from heap)
             , "  ret"
             , "_caller:"
             , "  bl _callee"
@@ -829,7 +830,7 @@ provenanceTests = testGroup "Provenance" [
       -- Untagging a register with ProvUnknown doesn't make it safe
       let src = T.unlines
             [ "foo:"
-            , "  ldr x8, [x20]"    -- x8 = Unknown, ProvUnknown
+            , "  ldr x8, [x21]"    -- x8 = Unknown, ProvUnknown (from heap)
             , "  and x8, x8, #-8"  -- untag doesn't upgrade ProvUnknown
             , "  ldr x0, [x8]"     -- violation: x8 is Unknown, ProvUnknown
             , "  ret"
@@ -844,7 +845,7 @@ provenanceTests = testGroup "Provenance" [
       -- This is the key case that kind tracking prevents.
       let src = T.unlines
             [ "foo:"
-            , "  ldr x8, [x20]"    -- x8 = Unknown, ProvUnknown, KindScalar
+            , "  ldr x8, [x21]"    -- x8 = Unknown, ProvUnknown (from heap)
             , "  add x9, x20, x8"  -- x9 = Unknown, ProvPublic, KindScalar
             , "  ldr x0, [x9]"     -- violation: x9 is scalar, not pointer
             , "  ret"
@@ -903,8 +904,8 @@ taintConfigTests = testGroup "TaintConfig" [
             , "  ldr x8, [x20, x0]"  -- x0 as index
             , "  ret"
             ]
-          cfg = TaintConfig $ Map.singleton "_mul_wnaf"
-                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty Set.empty)
+          cfg = TaintConfig (Map.singleton "_mul_wnaf"
+                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty Set.empty)) True
       case auditWithConfig cfg "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> do
@@ -921,8 +922,8 @@ taintConfigTests = testGroup "TaintConfig" [
             , "  ldr x8, [x20, x0]"  -- x0 as index
             , "  ret"
             ]
-          cfg = TaintConfig $ Map.singleton "_foo"
-                  (ArgPolicy Set.empty (Set.singleton X0) Set.empty Set.empty)
+          cfg = TaintConfig (Map.singleton "_foo"
+                  (ArgPolicy Set.empty (Set.singleton X0) Set.empty Set.empty)) True
       case auditWithConfig cfg "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
@@ -933,8 +934,8 @@ taintConfigTests = testGroup "TaintConfig" [
             , "  ldr x8, [x20, x0]"  -- x0 as secret index -> violation
             , "  ret"
             ]
-          cfg = TaintConfig $ Map.singleton "_mul_wnaf"
-                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty Set.empty)
+          cfg = TaintConfig (Map.singleton "_mul_wnaf"
+                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty Set.empty)) True
       case auditInterProcWithConfig cfg "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> do
@@ -969,8 +970,8 @@ taintConfigTests = testGroup "TaintConfig" [
             , "  ldr x9, [x21, x8]"   -- Use as index -> violation
             , "  ret"
             ]
-          cfg = TaintConfig $ Map.singleton "_foo"
-                  (ArgPolicy Set.empty Set.empty (Set.singleton 8) Set.empty)
+          cfg = TaintConfig (Map.singleton "_foo"
+                  (ArgPolicy Set.empty Set.empty (Set.singleton 8) Set.empty)) True
       case auditWithConfig cfg "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> do
@@ -989,8 +990,8 @@ taintConfigTests = testGroup "TaintConfig" [
             , "  ldr x9, [x21, x8]"   -- Use as index -> should be safe
             , "  ret"
             ]
-          cfg = TaintConfig $ Map.singleton "_foo"
-                  (ArgPolicy Set.empty Set.empty Set.empty (Set.singleton 16))
+          cfg = TaintConfig (Map.singleton "_foo"
+                  (ArgPolicy Set.empty Set.empty Set.empty (Set.singleton 16))) True
       case auditWithConfig cfg "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
@@ -1003,9 +1004,9 @@ taintConfigTests = testGroup "TaintConfig" [
             , "  ldr x9, [x21, x8]"   -- Use as index -> violation (secret wins)
             , "  ret"
             ]
-          cfg = TaintConfig $ Map.singleton "_foo"
+          cfg = TaintConfig (Map.singleton "_foo"
                   (ArgPolicy Set.empty Set.empty
-                    (Set.singleton 8) (Set.singleton 8))
+                    (Set.singleton 8) (Set.singleton 8))) True
       case auditWithConfig cfg "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> do
@@ -1027,8 +1028,8 @@ taintConfigTests = testGroup "TaintConfig" [
             , "  ldr x9, [x21, x8]"   -- Use as index -> violation
             , "  ret"
             ]
-          cfg = TaintConfig $ Map.singleton "_foo"
-                  (ArgPolicy Set.empty Set.empty (Set.singleton 8) Set.empty)
+          cfg = TaintConfig (Map.singleton "_foo"
+                  (ArgPolicy Set.empty Set.empty (Set.singleton 8) Set.empty)) True
       case auditWithConfig cfg "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> do
@@ -1049,8 +1050,8 @@ taintConfigTests = testGroup "TaintConfig" [
             , "  ldr x9, [x21, x8]"   -- Use as index -> violation
             , "  ret"
             ]
-          cfg = TaintConfig $ Map.singleton "_foo"
-                  (ArgPolicy Set.empty Set.empty (Set.singleton 24) Set.empty)
+          cfg = TaintConfig (Map.singleton "_foo"
+                  (ArgPolicy Set.empty Set.empty (Set.singleton 24) Set.empty)) True
       case auditWithConfig cfg "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> do
@@ -1063,22 +1064,23 @@ taintConfigTests = testGroup "TaintConfig" [
 
   , testCase "stg slot cleared on non-constant x20 update" $ do
       -- Secret at offset 8, then x20 updated non-constantly
-      -- Should clear slot map, load yields unknown (not secret)
-      -- Note: x20 itself becomes unknown, causing a base violation too
+      -- Should clear slot map. With STG-public assumption, load yields public.
+      -- Note: x20 itself becomes unknown, causing a base violation
       let src = T.unlines
             [ "_foo:"
             , "  add x20, x20, x1"    -- Non-constant update clears map, x20 unknown
-            , "  ldr x8, [x20, #8]"   -- Unknown base x20 + load yields unknown
-            , "  ldr x9, [x21, x8]"   -- Use as index -> unknown violation
+            , "  ldr x8, [x20, #8]"   -- Unknown base x20, load yields public (STG)
+            , "  ldr x9, [x21, x8]"   -- x8 is public, no index violation
             , "  ret"
             ]
-          cfg = TaintConfig $ Map.singleton "_foo"
-                  (ArgPolicy Set.empty Set.empty (Set.singleton 8) Set.empty)
+          cfg = TaintConfig (Map.singleton "_foo"
+                  (ArgPolicy Set.empty Set.empty (Set.singleton 8) Set.empty)) True
       case auditWithConfig cfg "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> do
-          -- Two violations: unknown base x20, unknown index x8
-          assertEqual "two violations" 2 (length (arViolations ar))
+          -- One violation: unknown base x20
+          -- (x8 is public due to STG-public assumption after map clear)
+          assertEqual "one violation" 1 (length (arViolations ar))
   ]
 
 -- NCT scanner tests

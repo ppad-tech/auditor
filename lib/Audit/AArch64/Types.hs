@@ -45,6 +45,7 @@ module Audit.AArch64.Types (
 
     -- * Taint configuration
   , TaintConfig(..)
+  , defaultTaintConfig
   , ArgPolicy(..)
   , emptyArgPolicy
   ) where
@@ -434,9 +435,24 @@ instance FromJSON ArgPolicy where
         (parseInts stgSecretInts) (parseInts stgPublicInts)
 
 -- | Taint configuration: maps function symbols to argument policies.
-newtype TaintConfig = TaintConfig
-  { tcPolicies :: Map Text ArgPolicy
+-- Also controls global analysis assumptions.
+data TaintConfig = TaintConfig
+  { tcPolicies        :: !(Map Text ArgPolicy)
+    -- ^ Per-function argument taint policies
+  , tcAssumeStgPublic :: !Bool
+    -- ^ Assume untracked STG stack slots are public pointers (default: True).
+    -- GHC's STG stack holds closure pointers and return addresses, which are
+    -- inherently public. Set to False for paranoid mode.
   } deriving (Eq, Show)
 
+-- | Default taint config with no policies and STG-public assumption on.
+defaultTaintConfig :: TaintConfig
+defaultTaintConfig = TaintConfig
+  { tcPolicies        = Map.empty
+  , tcAssumeStgPublic = True
+  }
+
 instance FromJSON TaintConfig where
-  parseJSON v = TaintConfig <$> parseJSON v
+  parseJSON v = do
+    policies <- parseJSON v
+    pure $ TaintConfig policies True
