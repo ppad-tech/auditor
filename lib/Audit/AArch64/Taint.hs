@@ -851,6 +851,9 @@ loadFromStack dst addr st = case addr of
     | isPublicPointer base st ->
         setTaintLoadHeapSlot dst base (fromInteger imm) st
   -- Secret data pointer with register offset: [base, xM] variants
+  -- Note: Register-offset modes don't support refined heap slots because
+  -- the offset is dynamic - we can't determine which slot is being accessed.
+  -- These fall through to coarse heap handling if not secret data pointers.
   BaseReg base _idx
     | isSecretDataPointer base st ->
         setTaintProvKind dst Secret ProvUnknown KindScalar st

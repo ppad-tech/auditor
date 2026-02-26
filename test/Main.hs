@@ -15,14 +15,14 @@ import qualified Data.Text as T
 import Test.Tasty
 import Test.Tasty.HUnit
 
--- | Check if a violation reason is secret (not unknown).
+-- | Check if a violation is secret-derived (not unknown or structural).
 isSecretViolation :: ViolationReason -> Bool
 isSecretViolation r = case r of
   SecretBase _     -> True
   SecretIndex _    -> True
   UnknownBase _    -> False
   UnknownIndex _   -> False
-  NonConstOffset   -> True
+  NonConstOffset   -> False  -- Structural violation, not secret-derived
 
 main :: IO ()
 main = defaultMain $ testGroup "ppad-auditor" [
