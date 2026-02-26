@@ -178,20 +178,27 @@ initTaintStateWith assumeStgPublic = TaintState
 -- | Seed argument registers and STG stack slots according to policy.
 -- Secret registers are marked Secret with ProvUnknown.
 -- Public registers are marked Public with ProvPublic.
--- If a register/slot appears in both lists, secret takes precedence.
+-- Secret pointee registers are marked Public/ProvSecretData/KindPtr.
+-- If a register/slot appears in multiple lists, secret takes precedence.
 seedArgs :: ArgPolicy -> TaintState -> TaintState
 seedArgs policy st =
-  let -- Apply public first, then secret (so secret wins on overlap)
+  let -- Apply public first, then secret pointee, then secret (so secret wins)
       st1 = Set.foldr markPublic st (apPublic policy)
-      st2 = Set.foldr markSecret st1 (apSecret policy)
+      st2 = Set.foldr markSecretPointee st1 (apSecretPointee policy)
+      st3 = Set.foldr markSecret st2 (apSecret policy)
       -- Seed STG stack slots
-      st3 = Set.foldr markStgPublic st2 (apStgPublic policy)
-      st4 = Set.foldr markStgSecret st3 (apStgSecret policy)
-  in  st4
+      st4 = Set.foldr markStgPublic st3 (apStgPublic policy)
+      st5 = Set.foldr markStgSecret st4 (apStgSecret policy)
+  in  st5
   where
     markPublic r s = s
       { tsRegs = Map.insert r Public (tsRegs s)
       , tsProv = Map.insert r ProvPublic (tsProv s)
+      }
+    markSecretPointee r s = s
+      { tsRegs = Map.insert r Public (tsRegs s)
+      , tsProv = Map.insert r ProvSecretData (tsProv s)
+      , tsKind = Map.insert r KindPtr (tsKind s)
       }
     markSecret r s = s
       { tsRegs = Map.insert r Secret (tsRegs s)
@@ -609,6 +616,11 @@ isPublicPointer :: Reg -> TaintState -> Bool
 isPublicPointer r st =
   getKind r st == KindPtr && getProvenance r st == ProvPublic
 
+-- | Check if a register is a pointer to secret data.
+-- Loads through such pointers produce Secret values.
+isSecretDataPointer :: Reg -> TaintState -> Bool
+isSecretDataPointer r st = getProvenance r st == ProvSecretData
+
 -- | Set a heap slot for a (base, offset) pair.
 setHeapSlot :: Reg -> Int -> Taint -> Provenance -> RegKind -> TaintState
             -> TaintState
@@ -825,6 +837,10 @@ loadFromStack dst addr st = case addr of
     setTaintProv dst Public ProvPublic st  -- GOT/PLT entry -> address
   Literal _ ->
     setTaintProv dst Public ProvPublic st  -- PC-relative literal -> address
+  -- Secret data pointer: [base, #imm] where base points to secret data
+  BaseImm base _imm
+    | isSecretDataPointer base st ->
+        setTaintProvKind dst Secret ProvUnknown KindScalar st
   -- Refined heap slot: [base, #imm] where base is a public pointer
   BaseImm base imm
     | isPublicPointer base st ->
@@ -867,6 +883,11 @@ loadPairFromStack dst1 dst2 addr st = case addr of
         delta = negate (fromInteger imm)
         st' = setTaintLoadStgStack dst1 off (setTaintLoadStgStack dst2 (off+8) st)
     in  shiftStgStackMap delta st'
+  -- Secret data pointer: [base, #imm] where base points to secret data
+  BaseImm base _imm
+    | isSecretDataPointer base st ->
+        setTaintProvKind dst1 Secret ProvUnknown KindScalar
+          (setTaintProvKind dst2 Secret ProvUnknown KindScalar st)
   -- Refined heap slot: [base, #imm] where base is a public pointer
   BaseImm base imm
     | isPublicPointer base st ->

@@ -537,7 +537,7 @@ auditTests = testGroup "Audit" [
             , "  ret"
             ]
           cfg = TaintConfig (Map.singleton "_foo"
-                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty Set.empty)) True
+                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty Set.empty Set.empty)) True
       case auditWithConfig cfg "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> do
@@ -561,7 +561,7 @@ auditTests = testGroup "Audit" [
             , "  ret"
             ]
           cfg = TaintConfig (Map.singleton "_foo"
-                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty Set.empty)) True
+                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty Set.empty Set.empty)) True
       case auditWithConfig cfg "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> do
@@ -586,7 +586,7 @@ auditTests = testGroup "Audit" [
             , "  ret"
             ]
           cfg = TaintConfig (Map.singleton "_foo"
-                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty Set.empty)) True
+                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty Set.empty Set.empty)) True
       case auditWithConfig cfg "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
@@ -604,7 +604,7 @@ auditTests = testGroup "Audit" [
             , "  ret"
             ]
           cfg = TaintConfig (Map.singleton "_foo"
-                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty Set.empty)) True
+                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty Set.empty Set.empty)) True
       case auditWithConfig cfg "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> do
@@ -626,7 +626,7 @@ auditTests = testGroup "Audit" [
             , "  ret"
             ]
           cfg = TaintConfig (Map.singleton "_foo"
-                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty Set.empty)) True
+                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty Set.empty Set.empty)) True
       case auditWithConfig cfg "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> do
@@ -884,17 +884,17 @@ taintConfigTests = testGroup "TaintConfig" [
         Right _ -> assertFailure "should have failed on invalid register"
 
   , testCase "seedArgs marks secret" $ do
-      let policy = ArgPolicy (Set.singleton X0) Set.empty Set.empty Set.empty
+      let policy = ArgPolicy (Set.singleton X0) Set.empty Set.empty Set.empty Set.empty
           st = seedArgs policy initTaintState
       assertEqual "X0 is secret" Secret (getTaint X0 st)
 
   , testCase "seedArgs marks public" $ do
-      let policy = ArgPolicy Set.empty (Set.singleton X0) Set.empty Set.empty
+      let policy = ArgPolicy Set.empty (Set.singleton X0) Set.empty Set.empty Set.empty
           st = seedArgs policy initTaintState
       assertEqual "X0 is public" Public (getTaint X0 st)
 
   , testCase "secret takes precedence over public" $ do
-      let policy = ArgPolicy (Set.singleton X0) (Set.singleton X0) Set.empty Set.empty
+      let policy = ArgPolicy (Set.singleton X0) (Set.singleton X0) Set.empty Set.empty Set.empty
           st = seedArgs policy initTaintState
       assertEqual "X0 is secret" Secret (getTaint X0 st)
 
@@ -905,7 +905,7 @@ taintConfigTests = testGroup "TaintConfig" [
             , "  ret"
             ]
           cfg = TaintConfig (Map.singleton "_mul_wnaf"
-                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty Set.empty)) True
+                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty Set.empty Set.empty)) True
       case auditWithConfig cfg "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> do
@@ -923,7 +923,7 @@ taintConfigTests = testGroup "TaintConfig" [
             , "  ret"
             ]
           cfg = TaintConfig (Map.singleton "_foo"
-                  (ArgPolicy Set.empty (Set.singleton X0) Set.empty Set.empty)) True
+                  (ArgPolicy Set.empty (Set.singleton X0) Set.empty Set.empty Set.empty)) True
       case auditWithConfig cfg "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
@@ -935,7 +935,7 @@ taintConfigTests = testGroup "TaintConfig" [
             , "  ret"
             ]
           cfg = TaintConfig (Map.singleton "_mul_wnaf"
-                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty Set.empty)) True
+                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty Set.empty Set.empty)) True
       case auditInterProcWithConfig cfg "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> do
@@ -971,7 +971,7 @@ taintConfigTests = testGroup "TaintConfig" [
             , "  ret"
             ]
           cfg = TaintConfig (Map.singleton "_foo"
-                  (ArgPolicy Set.empty Set.empty (Set.singleton 8) Set.empty)) True
+                  (ArgPolicy Set.empty Set.empty Set.empty (Set.singleton 8) Set.empty)) True
       case auditWithConfig cfg "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> do
@@ -991,7 +991,7 @@ taintConfigTests = testGroup "TaintConfig" [
             , "  ret"
             ]
           cfg = TaintConfig (Map.singleton "_foo"
-                  (ArgPolicy Set.empty Set.empty Set.empty (Set.singleton 16))) True
+                  (ArgPolicy Set.empty Set.empty Set.empty Set.empty (Set.singleton 16))) True
       case auditWithConfig cfg "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
@@ -1005,7 +1005,7 @@ taintConfigTests = testGroup "TaintConfig" [
             , "  ret"
             ]
           cfg = TaintConfig (Map.singleton "_foo"
-                  (ArgPolicy Set.empty Set.empty
+                  (ArgPolicy Set.empty Set.empty Set.empty
                     (Set.singleton 8) (Set.singleton 8))) True
       case auditWithConfig cfg "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
@@ -1029,7 +1029,7 @@ taintConfigTests = testGroup "TaintConfig" [
             , "  ret"
             ]
           cfg = TaintConfig (Map.singleton "_foo"
-                  (ArgPolicy Set.empty Set.empty (Set.singleton 8) Set.empty)) True
+                  (ArgPolicy Set.empty Set.empty Set.empty (Set.singleton 8) Set.empty)) True
       case auditWithConfig cfg "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> do
@@ -1051,7 +1051,7 @@ taintConfigTests = testGroup "TaintConfig" [
             , "  ret"
             ]
           cfg = TaintConfig (Map.singleton "_foo"
-                  (ArgPolicy Set.empty Set.empty (Set.singleton 24) Set.empty)) True
+                  (ArgPolicy Set.empty Set.empty Set.empty (Set.singleton 24) Set.empty)) True
       case auditWithConfig cfg "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> do
@@ -1074,7 +1074,7 @@ taintConfigTests = testGroup "TaintConfig" [
             , "  ret"
             ]
           cfg = TaintConfig (Map.singleton "_foo"
-                  (ArgPolicy Set.empty Set.empty (Set.singleton 8) Set.empty)) True
+                  (ArgPolicy Set.empty Set.empty Set.empty (Set.singleton 8) Set.empty)) True
       case auditWithConfig cfg "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar -> do

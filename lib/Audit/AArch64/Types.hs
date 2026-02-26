@@ -333,16 +333,22 @@ joinTaint _ _             = Unknown  -- Public+Unknown or Unknown+Unknown
 -- | Provenance: tracks whether a value derives from known-public sources.
 -- Used to upgrade Unknown taint to Public when provenance can prove safety.
 data Provenance
-  = ProvPublic   -- ^ Derived from public root or constant
-  | ProvUnknown  -- ^ Unknown origin (e.g., loaded from memory)
+  = ProvPublic      -- ^ Derived from public root or constant
+  | ProvUnknown     -- ^ Unknown origin (e.g., loaded from memory)
+  | ProvSecretData  -- ^ Pointer to secret data (loads through it produce Secret)
   deriving (Eq, Ord, Show, Generic, NFData)
 
 instance ToJSON Provenance
 
--- | Join provenance: only ProvPublic if both are ProvPublic.
+-- | Join provenance: ProvPublic only if both are ProvPublic.
+-- ProvSecretData dominates ProvPublic (conservative: might point to secrets).
+-- ProvUnknown dominates everything (can't prove anything).
 joinProvenance :: Provenance -> Provenance -> Provenance
-joinProvenance ProvPublic ProvPublic = ProvPublic
-joinProvenance _ _                   = ProvUnknown
+joinProvenance ProvPublic ProvPublic           = ProvPublic
+joinProvenance ProvSecretData ProvSecretData   = ProvSecretData
+joinProvenance ProvSecretData ProvPublic       = ProvSecretData
+joinProvenance ProvPublic ProvSecretData       = ProvSecretData
+joinProvenance _ _                             = ProvUnknown
 
 -- | Register kind: distinguishes pointers from scalars.
 -- Used to restrict provenance upgrades to pointer-kind registers only.
@@ -401,20 +407,28 @@ instance ToJSON Violation where
 -- | Per-function argument taint policy.
 -- Specifies which registers and STG stack slots should be seeded.
 data ArgPolicy = ArgPolicy
-  { apSecret    :: !(Set Reg)  -- ^ Registers to mark as Secret
-  , apPublic    :: !(Set Reg)  -- ^ Registers to mark as Public
-  , apStgSecret :: !(Set Int)  -- ^ STG stack offsets (x20-relative) to mark Secret
-  , apStgPublic :: !(Set Int)  -- ^ STG stack offsets (x20-relative) to mark Public
+  { apSecret        :: !(Set Reg)
+    -- ^ Registers to mark as Secret (scalar values)
+  , apPublic        :: !(Set Reg)
+    -- ^ Registers to mark as Public
+  , apSecretPointee :: !(Set Reg)
+    -- ^ Registers that are pointers to secret data.
+    -- The pointer itself is public, but loads through it produce Secret values.
+  , apStgSecret     :: !(Set Int)
+    -- ^ STG stack offsets (x20-relative) to mark Secret
+  , apStgPublic     :: !(Set Int)
+    -- ^ STG stack offsets (x20-relative) to mark Public
   } deriving (Eq, Show)
 
 -- | Empty argument policy (no overrides).
 emptyArgPolicy :: ArgPolicy
-emptyArgPolicy = ArgPolicy Set.empty Set.empty Set.empty Set.empty
+emptyArgPolicy = ArgPolicy Set.empty Set.empty Set.empty Set.empty Set.empty
 
 instance FromJSON ArgPolicy where
   parseJSON = withObject "ArgPolicy" $ \o -> do
     secretTexts <- o .:? "secret"
     publicTexts <- o .:? "public"
+    secretPointeeTexts <- o .:? "secret_pointee"
     stgSecretInts <- o .:? "stg_secret"
     stgPublicInts <- o .:? "stg_public"
     let parseRegs :: Maybe [Text] -> Either Text (Set Reg)
@@ -428,10 +442,11 @@ instance FromJSON ArgPolicy where
         parseInts :: Maybe [Int] -> Set Int
         parseInts Nothing = Set.empty
         parseInts (Just is) = Set.fromList is
-    case (parseRegs secretTexts, parseRegs publicTexts) of
-      (Left e, _) -> fail (T.unpack e)
-      (_, Left e) -> fail (T.unpack e)
-      (Right s, Right p) -> pure $ ArgPolicy s p
+    case (parseRegs secretTexts, parseRegs publicTexts, parseRegs secretPointeeTexts) of
+      (Left e, _, _) -> fail (T.unpack e)
+      (_, Left e, _) -> fail (T.unpack e)
+      (_, _, Left e) -> fail (T.unpack e)
+      (Right s, Right p, Right sp) -> pure $ ArgPolicy s p sp
         (parseInts stgSecretInts) (parseInts stgPublicInts)
 
 -- | Taint configuration: maps function symbols to argument policies.
