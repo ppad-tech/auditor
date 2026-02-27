@@ -1564,20 +1564,25 @@ tailCallTests = testGroup "TailCall" [
           assertEqual "secret violation" 1
             (length $ filter isSecretViolation (map vReason (arViolations ar)))
 
-  -- Indirect jump handling
-  , testCase "indirect jump invalidates STG regs" $ do
+  -- Indirect call preserves callee-saved (ABI requirement)
+  , testCase "indirect call preserves callee-saved taint" $ do
       let src = T.unlines
             [ "_foo:"
-            , "  mov x22, x0"
+            , "  mov x23, x0"
             , "  ldr x8, [x19]"
-            , "  br x8"
+            , "  blr x8"
+            , "  ldr x1, [x20, x23]"
+            , "  ret"
             ]
           cfg = TaintConfig (Map.singleton "_foo"
                   (ArgPolicy (Set.singleton X0) Set.empty Set.empty
                     Set.empty Set.empty)) True
       case auditInterProcWithConfig cfg "test" src of
         Left e -> assertFailure $ "parse failed: " ++ show e
-        Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
+        Right ar ->
+          -- x23 is callee-saved, so taint preserved across blr
+          assertEqual "x23 secret preserved" 1
+            (length $ filter isSecretViolation (map vReason (arViolations ar)))
 
   -- Tail call to unknown function
   , testCase "tail call to unknown function is conservative" $ do
@@ -1672,6 +1677,24 @@ tailCallTests = testGroup "TailCall" [
         Left e -> assertFailure $ "parse failed: " ++ show e
         Right ar ->
           assertEqual "x0 secret preserved" 1
+            (length $ filter isSecretViolation (map vReason (arViolations ar)))
+
+  -- Callee-saved registers preserved across external bl calls
+  , testCase "external bl preserves callee-saved taint" $ do
+      let src = T.unlines
+            [ "_foo:"
+            , "  mov x23, x0"
+            , "  bl _external_func"
+            , "  ldr x1, [x20, x23]"
+            , "  ret"
+            ]
+          cfg = TaintConfig (Map.singleton "_foo"
+                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty
+                    Set.empty Set.empty)) True
+      case auditInterProcWithConfig cfg "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar ->
+          assertEqual "x23 secret preserved across external call" 1
             (length $ filter isSecretViolation (map vReason (arViolations ar)))
 
   ]

@@ -1010,18 +1010,6 @@ invalidateCallerSaved st = st
       , X16, X17
       ]
 
--- | Invalidate STG argument registers for unknown tail call targets.
--- STG calling convention: X22=R1 (closure), X23-X27=R2-R6 (args).
--- Used when we can't determine the tail call target (br xN or unknown symbol).
-invalidateStgArgRegs :: TaintState -> TaintState
-invalidateStgArgRegs st = st
-  { tsRegs = foldr (\r -> Map.insert r Unknown) (tsRegs st) stgArgRegs
-  , tsProv = foldr (\r -> Map.insert r ProvUnknown) (tsProv st) stgArgRegs
-  , tsKind = foldr (\r -> Map.insert r KindUnknown) (tsKind st) stgArgRegs
-  }
-  where
-    stgArgRegs = [X22, X23, X24, X25, X26, X27]
-
 -- | Join two taint states (element-wise join).
 -- For registers in both, take the join. For registers in only one, keep.
 -- Stack slots (SP and STG), provenance, kinds, and heap bucket are also joined.
@@ -1225,7 +1213,7 @@ analyzeBlockWithSummaries bb st0 summaries = foldl' go st0 (bbLines bb)
 
 -- | Transfer with summary application for calls and tail calls.
 -- For in-file tail calls, state flows via CFG edges - no summary application.
--- For external tail calls, we conservatively invalidate STG arg registers.
+-- For external calls/jumps, we preserve callee-saved registers per ABI.
 transferWithSummary :: Instr -> TaintState -> Map Text FuncSummary -> TaintState
 transferWithSummary instr st summaries = case instr of
   Bl target ->
@@ -1238,9 +1226,9 @@ transferWithSummary instr st summaries = case instr of
     | isFunctionLabel target ->
         case Map.lookup target summaries of
           Just _  -> st  -- In-file: CFG edge propagates state
-          Nothing -> invalidateStgArgRegs st  -- External: conservative
-  -- Indirect jumps: conservative treatment
-  Br _ -> invalidateStgArgRegs st
+          Nothing -> invalidateCallerSaved st  -- External: ABI preserves X19-X28
+  -- Indirect jumps (STG closure evaluation): ABI preserves callee-saved
+  Br _ -> invalidateCallerSaved st
   _ -> transfer instr st
 
 -- | Run inter-procedural fixpoint analysis.
