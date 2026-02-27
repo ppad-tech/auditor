@@ -1224,6 +1224,8 @@ analyzeBlockWithSummaries bb st0 summaries = foldl' go st0 (bbLines bb)
       Just instr -> transferWithSummary instr st summaries
 
 -- | Transfer with summary application for calls and tail calls.
+-- For in-file tail calls, state flows via CFG edges - no summary application.
+-- For external tail calls, we conservatively invalidate STG arg registers.
 transferWithSummary :: Instr -> TaintState -> Map Text FuncSummary -> TaintState
 transferWithSummary instr st summaries = case instr of
   Bl target ->
@@ -1235,8 +1237,8 @@ transferWithSummary instr st summaries = case instr of
   B target
     | isFunctionLabel target ->
         case Map.lookup target summaries of
-          Just summ -> applySummary summ st
-          Nothing   -> invalidateStgArgRegs st
+          Just _  -> st  -- In-file: CFG edge propagates state
+          Nothing -> invalidateStgArgRegs st  -- External: conservative
   -- Indirect jumps: conservative treatment
   Br _ -> invalidateStgArgRegs st
   _ -> transfer instr st

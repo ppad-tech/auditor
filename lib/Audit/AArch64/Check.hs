@@ -26,7 +26,7 @@ module Audit.AArch64.Check (
   ) where
 
 import Audit.AArch64.CFG (BasicBlock(..), CFG(..), cfgBlockCount, indexBlock,
-                          functionLabels, functionBlocks)
+                          blockFunction)
 import Audit.AArch64.Taint
 import Audit.AArch64.Types
   ( Reg(..), Instr(..), Line(..), AddrMode(..)
@@ -214,7 +214,8 @@ checkCFGInterProc sym cfg =
         [ fst (checkBlockWithSummary blockSym summaries inState (bbLines bb))
         | idx <- [0..nBlocks-1]
         , let bb = indexBlock cfg idx
-              blockSym = fromMaybe sym (bbLabel bb)
+              -- Use enclosing function label, not block label
+              blockSym = fromMaybe sym (blockFunction cfg idx)
               inState = IM.findWithDefault initTaintState idx inStates
         ]
 
@@ -246,7 +247,8 @@ checkCFGWithConfig tcfg sym cfg =
         [ fst (checkBlock blockSym inState (bbLines bb))
         | idx <- [0..nBlocks-1]
         , let bb = indexBlock cfg idx
-              blockSym = fromMaybe sym (bbLabel bb)
+              -- Use enclosing function label, not block label
+              blockSym = fromMaybe sym (blockFunction cfg idx)
               inState = IM.findWithDefault initTaintState idx inStates
         ]
 
@@ -263,6 +265,7 @@ checkCFGInterProcWithConfig tcfg sym cfg =
         [ fst (checkBlockWithSummary blockSym summaries inState (bbLines bb))
         | idx <- [0..nBlocks-1]
         , let bb = indexBlock cfg idx
-              blockSym = fromMaybe sym (bbLabel bb)
+              -- Use enclosing function label, not block label
+              blockSym = fromMaybe sym (blockFunction cfg idx)
               inState = IM.findWithDefault initTaintState idx inStates
         ]

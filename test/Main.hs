@@ -1656,4 +1656,22 @@ tailCallTests = testGroup "TailCall" [
           assertEqual "secret violation" 1
             (length $ filter isSecretViolation (map vReason (arViolations ar)))
 
+  -- ABI argument registers preserved across in-file tail calls
+  , testCase "tail call preserves x0 argument taint" $ do
+      let src = T.unlines
+            [ "_caller:"
+            , "  b _callee_info"
+            , "_callee_info:"
+            , "  ldr x1, [x20, x0]"
+            , "  ret"
+            ]
+          cfg = TaintConfig (Map.singleton "_caller"
+                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty
+                    Set.empty Set.empty)) True
+      case auditInterProcWithConfig cfg "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar ->
+          assertEqual "x0 secret preserved" 1
+            (length $ filter isSecretViolation (map vReason (arViolations ar)))
+
   ]

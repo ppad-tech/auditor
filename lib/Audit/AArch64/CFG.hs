@@ -19,6 +19,7 @@ module Audit.AArch64.CFG (
   , blockSuccessors
   , cfgBlockCount
   , indexBlock
+  , blockFunction
     -- * Function partitioning
   , isFunctionLabel
   , functionBlocks
@@ -34,6 +35,7 @@ import Audit.AArch64.Types
 import Control.DeepSeq (NFData)
 import Data.List (foldl')
 import Data.Map.Strict (Map)
+import Data.Maybe (listToMaybe)
 import qualified Data.Map.Strict as Map
 import Data.Primitive.Array (Array)
 import qualified Data.Primitive.Array as A
@@ -75,6 +77,13 @@ cfgBlockCount cfg = A.sizeofArray (cfgBlocks cfg)
 -- | Index into the CFG's block array.
 indexBlock :: CFG -> Int -> BasicBlock
 indexBlock cfg i = A.indexArray (cfgBlocks cfg) i
+
+-- | Find the enclosing function label for a block index.
+-- Returns Nothing if the block doesn't belong to any function.
+blockFunction :: CFG -> Int -> Maybe Text
+blockFunction cfg idx =
+  listToMaybe [ func | (func, idxs) <- Map.toList (cfgFuncBlocks cfg)
+                     , idx `elem` idxs ]
 
 -- | Build a CFG from parsed assembly lines.
 buildCFG :: [Line] -> CFG
