@@ -201,25 +201,22 @@ checkIndex sym ln instr idx st =
     -- No provenance upgrade for indices - they are scalar values
 
 -- | Check entire CFG with inter-procedural analysis.
--- Computes function summaries via fixpoint, then checks each function.
+-- Uses whole-file dataflow with summaries to propagate taint across
+-- tail call boundaries.
 checkCFGInterProc :: Text -> CFG -> AuditResult
 checkCFGInterProc sym cfg =
   let summaries = runInterProc cfg
-      funcs = functionLabels cfg
+      -- Use empty config with whole-file dataflow
+      emptyConfig = TaintConfig Map.empty True
+      inStates = runDataflowWithConfigAndSummaries emptyConfig summaries cfg
+      nBlocks = cfgBlockCount cfg
   in  mconcat
-        [ checkFunction cfg sym func summaries
-        | func <- funcs
+        [ fst (checkBlockWithSummary blockSym summaries inState (bbLines bb))
+        | idx <- [0..nBlocks-1]
+        , let bb = indexBlock cfg idx
+              blockSym = fromMaybe sym (bbLabel bb)
+              inState = IM.findWithDefault initTaintState idx inStates
         ]
-  where
-    checkFunction c s func summs =
-      let blockIdxs = functionBlocks c func
-          inStates = runFunctionBlocks c blockIdxs summs
-      in  mconcat
-            [ fst (checkBlockWithSummary s summs inState (bbLines bb))
-            | idx <- blockIdxs
-            , let bb = indexBlock c idx
-                  inState = IM.findWithDefault initTaintState idx inStates
-            ]
 
 -- | Check a block using summaries for calls.
 -- Uses strict counters and cons-accumulation for violations.
@@ -254,26 +251,18 @@ checkCFGWithConfig tcfg sym cfg =
         ]
 
 -- | Check entire CFG with inter-procedural analysis and taint config.
+-- Uses whole-file dataflow with summaries to properly propagate taint
+-- across tail call boundaries.
 checkCFGInterProcWithConfig :: TaintConfig -> Text -> CFG -> AuditResult
 checkCFGInterProcWithConfig tcfg sym cfg =
   let summaries = runInterProcWithConfig tcfg cfg
-      funcs = functionLabels cfg
+      -- Run whole-file dataflow with config seeding AND summary application
+      inStates = runDataflowWithConfigAndSummaries tcfg summaries cfg
+      nBlocks = cfgBlockCount cfg
   in  mconcat
-        [ checkFunctionWithConfig cfg tcfg sym func summaries
-        | func <- funcs
+        [ fst (checkBlockWithSummary blockSym summaries inState (bbLines bb))
+        | idx <- [0..nBlocks-1]
+        , let bb = indexBlock cfg idx
+              blockSym = fromMaybe sym (bbLabel bb)
+              inState = IM.findWithDefault initTaintState idx inStates
         ]
-  where
-    checkFunctionWithConfig c tc s func summs =
-      let blockIdxs = functionBlocks c func
-          -- Seed entry state with function policy
-          baseEntry = initTaintState
-          entryState = case Map.lookup func (tcPolicies tc) of
-            Nothing -> baseEntry
-            Just policy -> seedArgs policy baseEntry
-          inStates = runFunctionBlocksWithEntry c blockIdxs summs entryState
-      in  mconcat
-            [ fst (checkBlockWithSummary s summs inState (bbLines bb))
-            | idx <- blockIdxs
-            , let bb = indexBlock c idx
-                  inState = IM.findWithDefault entryState idx inStates
-            ]

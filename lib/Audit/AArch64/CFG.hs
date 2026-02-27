@@ -203,10 +203,12 @@ isTerminator instr = case instr of
 -- | Extract successor labels from a terminating instruction.
 -- Note: Bl/Blr are NOT included as successors; calls are interprocedural
 -- boundaries. Fallthrough after call is handled by hasFallthrough.
+-- B to function labels (tail calls) ARE included - they create CFG edges
+-- for intra-file dataflow propagation.
 successorLabels :: Maybe Instr -> [Text]
 successorLabels Nothing = []
 successorLabels (Just instr) = case instr of
-  B lbl          -> [lbl]
+  B lbl -> [lbl]  -- Includes both local branches and tail calls
   BCond _ lbl    -> [lbl]  -- Plus fallthrough
   Bl _           -> []     -- Call; fallthrough handled separately
   Blr _          -> []     -- Indirect call
@@ -259,6 +261,7 @@ functionBlocks cfg funcLabel =
   Map.findWithDefault [] funcLabel (cfgFuncBlocks cfg)
 
 -- | Extract call targets from a block's instructions.
+-- Includes both bl (call with link) and b to function labels (tail call).
 callTargets :: BasicBlock -> [Text]
 callTargets bb =
   [ target | l <- bbLines bb
@@ -266,7 +269,9 @@ callTargets bb =
            , target <- getCallTarget instr ]
   where
     getCallTarget (Bl target) = [target]
-    getCallTarget _           = []
+    getCallTarget (B target)
+      | isFunctionLabel target = [target]  -- Tail call
+    getCallTarget _ = []
 
 -- | Build call graph: maps each function to its callees.
 -- Uses cached function blocks map for efficient lookup.

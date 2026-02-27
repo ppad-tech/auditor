@@ -28,6 +28,7 @@ module Audit.AArch64.Taint (
   , joinTaintState
   , runDataflow
   , runDataflowWithConfig
+  , runDataflowWithConfigAndSummaries
     -- * Function summaries
   , FuncSummary(..)
   , initSummary
@@ -47,6 +48,7 @@ import Audit.AArch64.CFG
   , blockSuccessors, functionLabels, functionBlocks
   , buildFunctionBlocksMap, buildCallerMap
   , cfgBlockCount, indexBlock
+  , isFunctionLabel
   )
 import Audit.AArch64.Types
   ( Reg(..), Instr(..), Line(..), Operand(..), AddrMode(..)
@@ -1008,6 +1010,18 @@ invalidateCallerSaved st = st
       , X16, X17
       ]
 
+-- | Invalidate STG argument registers for unknown tail call targets.
+-- STG calling convention: X22=R1 (closure), X23-X27=R2-R6 (args).
+-- Used when we can't determine the tail call target (br xN or unknown symbol).
+invalidateStgArgRegs :: TaintState -> TaintState
+invalidateStgArgRegs st = st
+  { tsRegs = foldr (\r -> Map.insert r Unknown) (tsRegs st) stgArgRegs
+  , tsProv = foldr (\r -> Map.insert r ProvUnknown) (tsProv st) stgArgRegs
+  , tsKind = foldr (\r -> Map.insert r KindUnknown) (tsKind st) stgArgRegs
+  }
+  where
+    stgArgRegs = [X22, X23, X24, X25, X26, X27]
+
 -- | Join two taint states (element-wise join).
 -- For registers in both, take the join. For registers in only one, keep.
 -- Stack slots (SP and STG), provenance, kinds, and heap bucket are also joined.
@@ -1209,7 +1223,7 @@ analyzeBlockWithSummaries bb st0 summaries = foldl' go st0 (bbLines bb)
       Nothing -> st
       Just instr -> transferWithSummary instr st summaries
 
--- | Transfer with summary application for calls.
+-- | Transfer with summary application for calls and tail calls.
 transferWithSummary :: Instr -> TaintState -> Map Text FuncSummary -> TaintState
 transferWithSummary instr st summaries = case instr of
   Bl target ->
@@ -1217,6 +1231,14 @@ transferWithSummary instr st summaries = case instr of
       Just summ -> applySummary summ st
       Nothing   -> invalidateCallerSaved st
   Blr _ -> invalidateCallerSaved st
+  -- Tail calls: b to function label
+  B target
+    | isFunctionLabel target ->
+        case Map.lookup target summaries of
+          Just summ -> applySummary summ st
+          Nothing   -> invalidateStgArgRegs st
+  -- Indirect jumps: conservative treatment
+  Br _ -> invalidateStgArgRegs st
   _ -> transfer instr st
 
 -- | Run inter-procedural fixpoint analysis.
@@ -1312,6 +1334,67 @@ runDataflowWithConfig tcfg cfg
           ins' = IM.insert s newIn ins
           wl' = if oldIn /= newIn then IS.insert s wl else wl
       in  propagate ss out wl' ins'
+
+-- | Run forward dataflow with taint config and function summaries.
+-- Combines config-based entry seeding with summary application at calls.
+-- This enables whole-file dataflow that respects both taint configs and
+-- inter-procedural summaries (including tail call propagation).
+runDataflowWithConfigAndSummaries :: TaintConfig -> Map Text FuncSummary
+                                  -> CFG -> IntMap TaintState
+runDataflowWithConfigAndSummaries tcfg summaries cfg
+  | nBlocks == 0 = IM.empty
+  | otherwise = go initWorklist initIn IM.empty
+  where
+    nBlocks = cfgBlockCount cfg
+    assumeStg = tcAssumeStgPublic tcfg
+    baseState = initTaintStateWith assumeStg
+    emptyState = emptyTaintStateWith assumeStg
+
+    -- Build a map from block index to entry taint state
+    -- Entry blocks of functions get their policy applied
+    initIn = IM.fromList
+      [ (i, entryState i (indexBlock cfg i))
+      | i <- [0..nBlocks-1]
+      ]
+
+    entryState idx bb =
+      case bbLabel bb of
+        Nothing -> baseState
+        Just lbl ->
+          -- Check if this block is a function entry
+          case functionBlocks cfg lbl of
+            (entry:_) | entry == idx ->
+              case Map.lookup lbl (tcPolicies tcfg) of
+                Nothing -> baseState
+                Just policy -> seedArgs policy baseState
+            _ -> baseState
+
+    initWorklist = IS.fromList [0..nBlocks-1]
+
+    go worklist inStates outStates
+      | IS.null worklist = inStates
+      | otherwise =
+          let (idx, worklist') = IS.deleteFindMin worklist
+              bb = indexBlock cfg idx
+              inState = IM.findWithDefault baseState idx inStates
+              -- Use analyzeBlockWithSummaries to apply summaries at calls
+              outState = analyzeBlockWithSummaries bb inState summaries
+              oldOut = IM.lookup idx outStates
+              changed = oldOut /= Just outState
+              outStates' = IM.insert idx outState outStates
+              succs = blockSuccessors cfg idx
+              (worklist'', inStates') = if changed
+                then propagateS succs outState worklist' inStates
+                else (worklist', inStates)
+          in  go worklist'' inStates' outStates'
+
+    propagateS [] _ wl ins = (wl, ins)
+    propagateS (s:ss) out wl ins =
+      let oldIn = IM.findWithDefault emptyState s ins
+          newIn = joinTaintState oldIn out
+          ins' = IM.insert s newIn ins
+          wl' = if oldIn /= newIn then IS.insert s wl else wl
+      in  propagateS ss out wl' ins'
 
 -- | Run inter-procedural analysis with taint config.
 -- Precomputes caches for function blocks and callers.

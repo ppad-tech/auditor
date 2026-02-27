@@ -34,6 +34,7 @@ main = defaultMain $ testGroup "ppad-auditor" [
   , taintConfigTests
   , nctTests
   , callGraphTests
+  , tailCallTests
   ]
 
 -- Parser tests
@@ -1469,4 +1470,190 @@ callGraphTests = testGroup "CallGraph" [
           let cg = buildCallGraph lns
               reachable = reachableSymbols "_missing" cg
           assertEqual "empty set" Set.empty reachable
+  ]
+
+-- Tail call inter-procedural tests
+
+tailCallTests :: TestTree
+tailCallTests = testGroup "TailCall" [
+
+  -- Basic tail call taint propagation
+  -- Uses x23 (R2 in STG) since x22 (HpLim) is a public root
+    testCase "tail call propagates unknown taint" $ do
+      let src = T.unlines
+            [ "_caller:"
+            , "  ldr x23, [x21]"
+            , "  b _callee_info"
+            , "_callee_info:"
+            , "  ldr x0, [x20, x23]"
+            , "  ret"
+            ]
+      case auditInterProc "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> assertEqual "one violation" 1 (length (arViolations ar))
+
+  , testCase "tail call propagates secret taint" $ do
+      let src = T.unlines
+            [ "_caller:"
+            , "  mov x22, x0"
+            , "  b _callee_info"
+            , "_callee_info:"
+            , "  ldr x1, [x20, x22]"
+            , "  ret"
+            ]
+          cfg = TaintConfig (Map.singleton "_caller"
+                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty
+                    Set.empty Set.empty)) True
+      case auditInterProcWithConfig cfg "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar ->
+          assertEqual "secret violation" 1
+            (length $ filter isSecretViolation (map vReason (arViolations ar)))
+
+  -- Local branches still work
+  , testCase "local branch is intra-procedural" $ do
+      let src = T.unlines
+            [ "_foo:"
+            , "  mov x0, x1"
+            , "  b Llocal"
+            , "Llocal:"
+            , "  ldr x2, [x20, x0]"
+            , "  ret"
+            ]
+      case auditInterProc "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> assertEqual "one unknown violation" 1 (length (arViolations ar))
+
+  , testCase "NCG local branch (Lc prefix) is intra-procedural" $ do
+      let src = T.unlines
+            [ "_foo:"
+            , "  mov x22, x0"
+            , "  b LcaB"
+            , "LcaB:"
+            , "  ldr x1, [x20, x22]"
+            , "  ret"
+            ]
+          cfg = TaintConfig (Map.singleton "_foo"
+                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty
+                    Set.empty Set.empty)) True
+      case auditInterProcWithConfig cfg "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar ->
+          assertEqual "secret violation" 1
+            (length $ filter isSecretViolation (map vReason (arViolations ar)))
+
+  -- Chain of tail calls
+  , testCase "chain of tail calls propagates taint" $ do
+      let src = T.unlines
+            [ "_a:"
+            , "  mov x22, x0"
+            , "  b _b_info"
+            , "_b_info:"
+            , "  mov x23, x22"
+            , "  b _c_info"
+            , "_c_info:"
+            , "  ldr x1, [x20, x23]"
+            , "  ret"
+            ]
+          cfg = TaintConfig (Map.singleton "_a"
+                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty
+                    Set.empty Set.empty)) True
+      case auditInterProcWithConfig cfg "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar ->
+          assertEqual "secret violation" 1
+            (length $ filter isSecretViolation (map vReason (arViolations ar)))
+
+  -- Indirect jump handling
+  , testCase "indirect jump invalidates STG regs" $ do
+      let src = T.unlines
+            [ "_foo:"
+            , "  mov x22, x0"
+            , "  ldr x8, [x19]"
+            , "  br x8"
+            ]
+          cfg = TaintConfig (Map.singleton "_foo"
+                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty
+                    Set.empty Set.empty)) True
+      case auditInterProcWithConfig cfg "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
+
+  -- Tail call to unknown function
+  , testCase "tail call to unknown function is conservative" $ do
+      let src = T.unlines
+            [ "_foo:"
+            , "  mov x22, x0"
+            , "  b _unknown_info"
+            ]
+          cfg = TaintConfig (Map.singleton "_foo"
+                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty
+                    Set.empty Set.empty)) True
+      case auditInterProcWithConfig cfg "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar -> assertEqual "no violations" 0 (length (arViolations ar))
+
+  -- Secret pointee across tail call
+  , testCase "secret_pointee propagates across tail call" $ do
+      let src = T.unlines
+            [ "_caller:"
+            , "  mov x22, x0"
+            , "  b _callee_info"
+            , "_callee_info:"
+            , "  ldr x1, [x22, #0]"
+            , "  ldr x2, [x20, x1]"
+            , "  ret"
+            ]
+          cfg = TaintConfig (Map.singleton "_caller"
+                  (ArgPolicy Set.empty Set.empty (Set.singleton X0)
+                    Set.empty Set.empty)) True
+      case auditInterProcWithConfig cfg "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar ->
+          assertEqual "secret violation" 1
+            (length $ filter isSecretViolation (map vReason (arViolations ar)))
+
+  -- Mutual tail calls (fixpoint test)
+  , testCase "mutual tail calls reach fixpoint" $ do
+      let src = T.unlines
+            [ "_a_info:"
+            , "  cbnz x0, Lskip"
+            , "  b _b_info"
+            , "Lskip:"
+            , "  ret"
+            , "_b_info:"
+            , "  ldr x1, [x20, x22]"
+            , "  b _a_info"
+            ]
+          cfg = TaintConfig (Map.singleton "_a_info"
+                  (ArgPolicy (Set.singleton X22) Set.empty Set.empty
+                    Set.empty Set.empty)) True
+      case auditInterProcWithConfig cfg "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar ->
+          assertEqual "secret violation in cycle" 1
+            (length $ filter isSecretViolation (map vReason (arViolations ar)))
+
+  -- Mixed bl and b calls
+  , testCase "bl followed by tail call" $ do
+      let src = T.unlines
+            [ "_caller:"
+            , "  mov x22, x0"
+            , "  bl _helper"
+            , "  b _callee_info"
+            , "_helper:"
+            , "  ret"
+            , "_callee_info:"
+            , "  ldr x1, [x20, x22]"
+            , "  ret"
+            ]
+          cfg = TaintConfig (Map.singleton "_caller"
+                  (ArgPolicy (Set.singleton X0) Set.empty Set.empty
+                    Set.empty Set.empty)) True
+      case auditInterProcWithConfig cfg "test" src of
+        Left e -> assertFailure $ "parse failed: " ++ show e
+        Right ar ->
+          assertEqual "secret violation" 1
+            (length $ filter isSecretViolation (map vReason (arViolations ar)))
+
   ]
