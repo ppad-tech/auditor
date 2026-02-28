@@ -114,15 +114,11 @@ optParser = Options
      <> help "Show per-instruction details in NCT \
              \scan mode"
       )
-  <*> ( switch
-          ( long "show-runtime-patterns"
-         <> help "Show runtime patterns in NCT scan \
-                 \(hidden by default)"
-          )
-      <|> switch
-          ( long "show-ghc-runtime"
-         <> internal
-          )
+  <*> switch
+      ( long "show-runtime-patterns"
+     <> long "show-ghc-runtime"
+     <> help "Show runtime patterns in NCT scan \
+             \(hidden by default)"
       )
   <*> optional (strOption
       ( long "symbol"
@@ -158,15 +154,11 @@ optParser = Options
      <> help "Show callers instead of callees \
              \(use with --symbol)"
       )
-  <*> ( switch
-          ( long "assume-secondary-private"
-         <> help "Treat untracked secondary stack \
-                 \slots as private (default: public)"
-          )
-      <|> switch
-          ( long "assume-stg-private"
-         <> internal
-          )
+  <*> switch
+      ( long "assume-secondary-private"
+     <> long "assume-stg-private"
+     <> help "Treat untracked secondary stack \
+             \slots as private (default: public)"
       )
   <*> option runtimeReader
       ( long "runtime"

@@ -29,7 +29,8 @@ import Audit.AArch64.CFG
   ( BasicBlock(..), CFG(..)
   , cfgBlockCount, indexBlock, blockFunction
   )
-import Audit.AArch64.Runtime (RuntimeConfig)
+import Audit.AArch64.Runtime
+  (RuntimeConfig(..), SecondaryStack(..))
 import Audit.AArch64.Taint
 import Audit.AArch64.Types
   ( Reg(..), Instr(..), Line(..), AddrMode(..)
@@ -235,7 +236,10 @@ checkCFGInterProc :: RuntimeConfig -> Text -> CFG
                   -> AuditResult
 checkCFGInterProc rt sym cfg =
   let summaries = runInterProc rt cfg
-      emptyConfig = TaintConfig Map.empty True
+      assumeStg = case rtSecondaryStack rt of
+        Nothing -> False
+        Just ss -> ssAssumePublic ss
+      emptyConfig = TaintConfig Map.empty assumeStg
       inStates =
         runDataflowWithConfigAndSummaries rt emptyConfig
           summaries cfg
