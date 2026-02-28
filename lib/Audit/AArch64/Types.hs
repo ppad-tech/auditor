@@ -43,6 +43,11 @@ module Audit.AArch64.Types (
   , Violation(..)
   , ViolationReason(..)
 
+    -- * Non-constant-time findings
+  , NctReason(..)
+  , NctFinding(..)
+  , LineMap
+
     -- * Taint configuration
   , TaintConfig(..)
   , defaultTaintConfig
@@ -52,6 +57,7 @@ module Audit.AArch64.Types (
 
 import Control.DeepSeq (NFData)
 import Data.Aeson (ToJSON(..), FromJSON(..), (.=), (.:?), object, withObject)
+import Data.IntMap.Strict (IntMap)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Set (Set)
@@ -403,6 +409,24 @@ instance ToJSON Violation where
     , "instr"  .= show (vInstr v)
     , "reason" .= vReason v
     ]
+
+-- | Reason for flagging an instruction as non-constant-time.
+data NctReason
+  = CondBranch      -- ^ Conditional branch
+  | IndirectBranch  -- ^ Indirect branch (br, blr)
+  | Div             -- ^ Division (udiv, sdiv)
+  | RegIndexAddr    -- ^ Register-indexed memory access
+  deriving (Eq, Ord, Show, Generic, NFData)
+
+-- | A non-constant-time finding.
+data NctFinding = NctFinding
+  { nctLine   :: !Int       -- ^ Source line number
+  , nctInstr  :: !Instr     -- ^ The flagged instruction
+  , nctReason :: !NctReason -- ^ Why it was flagged
+  } deriving (Eq, Show, Generic, NFData)
+
+-- | Line number to Line map for efficient lookup.
+type LineMap = IntMap Line
 
 -- | Per-function argument taint policy.
 -- Specifies which registers and STG stack slots should be seeded.

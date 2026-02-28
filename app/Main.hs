@@ -3,15 +3,20 @@
 module Main where
 
 import Audit.AArch64
-  ( AuditResult(..), Violation(..), ViolationReason(..)
+  ( RuntimeConfig(..)
+  , ghcRuntime, genericRuntime
+  , AuditResult(..), Violation(..), ViolationReason(..)
   , TaintConfig(..)
-  , NctReason(..), NctFinding(..), nctLine, nctInstr, nctReason
-  , LineMap, buildLineMap, isGhcRuntimeFinding
+  , NctReason(..), NctFinding(..)
+  , nctLine, nctInstr, nctReason
+  , LineMap, buildLineMap
   , SymbolScanResult(..), scanNct
-  , buildCallGraph, allSymbols, reachableSymbols, reachingSymbols
+  , buildCallGraph, allSymbols
+  , reachableSymbols, reachingSymbols
   , symbolExists
   , auditFile, auditFileInterProc
-  , auditFileWithConfig, auditFileInterProcWithConfig
+  , auditFileWithConfig
+  , auditFileInterProcWithConfig
   , parseFile, regName, loadTaintConfig
   , scanNctFile
   )
@@ -29,6 +34,9 @@ import qualified Data.Text.IO as TIO
 import Options.Applicative
 import System.Exit (exitFailure, exitSuccess)
 
+data Runtime = Haskell | Generic
+  deriving (Eq, Show)
+
 data Options = Options
   { optInput          :: !FilePath
   , optJson           :: !Bool
@@ -39,14 +47,23 @@ data Options = Options
   , optDisplayUnknown :: !Bool
   , optScanNct        :: !Bool
   , optNctDetail      :: !Bool
-  , optShowGhcRuntime :: !Bool
+  , optShowRuntimePat :: !Bool
   , optSymbol         :: !(Maybe Text)
   , optZSymbol        :: !(Maybe Text)
   , optListSymbols    :: !Bool
   , optSymbolFilter   :: !(Maybe Text)
   , optCallers          :: !Bool
-  , optAssumeStgPrivate :: !Bool
+  , optAssumeSecPrivate :: !Bool
+  , optRuntime          :: !Runtime
   } deriving (Eq, Show)
+
+runtimeReader :: ReadM Runtime
+runtimeReader = eitherReader $ \s -> case s of
+  "haskell" -> Right Haskell
+  "generic" -> Right Generic
+  _         -> Left $
+    "unknown runtime: " ++ s
+    ++ " (expected haskell or generic)"
 
 optParser :: Parser Options
 optParser = Options
@@ -84,75 +101,115 @@ optParser = Options
   <*> switch
       ( long "display-unknown"
      <> short 'u'
-     <> help "Display unknown violations (only secret shown by default)"
+     <> help "Display unknown violations \
+             \(only secret shown by default)"
       )
   <*> switch
       ( long "scan-nct"
-     <> help "Scan for non-constant-time instructions (no taint analysis)"
+     <> help "Scan for non-constant-time instructions \
+             \(no taint analysis)"
       )
   <*> switch
       ( long "nct-detail"
-     <> help "Show per-instruction details in NCT scan mode"
+     <> help "Show per-instruction details in NCT \
+             \scan mode"
       )
-  <*> switch
-      ( long "show-ghc-runtime"
-     <> help "Show GHC runtime patterns in NCT scan (hidden by default)"
+  <*> ( switch
+          ( long "show-runtime-patterns"
+         <> help "Show runtime patterns in NCT scan \
+                 \(hidden by default)"
+          )
+      <|> switch
+          ( long "show-ghc-runtime"
+         <> internal
+          )
       )
   <*> optional (strOption
       ( long "symbol"
      <> short 's'
      <> metavar "SYMBOL"
-     <> help "Analyze only this symbol and its callees (NCT scan mode)"
+     <> help "Analyze only this symbol and its callees \
+             \(NCT scan mode)"
       ))
   <*> optional (strOption
       ( long "zsymbol"
      <> short 'z'
      <> metavar "SYMBOL"
-     <> help "Human-readable symbol, auto z-encoded with _info$def \
+     <> help "Human-readable symbol, auto z-encoded \
+             \with _info$def \
              \(e.g., pkg-1.0:Mod.Sub:func)"
       ))
   <*> switch
       ( long "list-symbols"
      <> short 'l'
-     <> help "List all function symbols in the assembly file"
+     <> help "List all function symbols in the \
+             \assembly file"
       )
   <*> optional (strOption
       ( long "filter"
      <> short 'f'
      <> metavar "PATTERN"
-     <> help "Filter symbols containing PATTERN (use with --list-symbols)"
+     <> help "Filter symbols containing PATTERN \
+             \(use with --list-symbols)"
       ))
   <*> switch
       ( long "callers"
      <> short 'c'
-     <> help "Show callers instead of callees (use with --symbol)"
+     <> help "Show callers instead of callees \
+             \(use with --symbol)"
       )
-  <*> switch
-      ( long "assume-stg-private"
-     <> help "Treat untracked STG stack slots as private (default: public)"
+  <*> ( switch
+          ( long "assume-secondary-private"
+         <> help "Treat untracked secondary stack \
+                 \slots as private (default: public)"
+          )
+      <|> switch
+          ( long "assume-stg-private"
+         <> internal
+          )
+      )
+  <*> option runtimeReader
+      ( long "runtime"
+     <> metavar "RUNTIME"
+     <> value Haskell
+     <> help "Runtime: haskell (default) or generic"
       )
 
 optInfo :: ParserInfo Options
 optInfo = info (optParser <**> helper)
   ( fullDesc
- <> progDesc "Audit AArch64 assembly for constant-time memory access"
- <> header "auditor - CT memory access auditor for AArch64"
+ <> progDesc "Audit AArch64 assembly for \
+             \constant-time memory access"
+ <> header "auditor - CT memory access auditor \
+           \for AArch64"
   )
+
+-- | Select runtime configuration from CLI option.
+selectRuntime :: Runtime -> RuntimeConfig
+selectRuntime Haskell = ghcRuntime
+selectRuntime Generic = genericRuntime
 
 main :: IO ()
 main = do
   opts <- execParser optInfo
+  let rt = selectRuntime (optRuntime opts)
   -- Compute effective symbol from --symbol or --zsymbol
   effSym <- case optZSymbol opts of
-    Just zs -> case zEncodeSymbol zs of
-      Left err -> do
-        TIO.putStrLn $ "Error: " <> err
+    Just zs -> case rtEncodeSymbol rt of
+      Nothing -> do
+        TIO.putStrLn
+          "Error: --zsymbol requires a runtime \
+          \with symbol encoding (use --runtime haskell)"
         exitFailure
-      Right encoded -> pure (Just encoded)
+      Just encoder -> case encoder zs of
+        Left err -> do
+          TIO.putStrLn $ "Error: " <> err
+          exitFailure
+        Right encoded -> pure (Just encoded)
     Nothing -> pure (optSymbol opts)
   let opts' = opts { optSymbol = effSym }
   if optListSymbols opts'
-    then listSymbols opts'
+    then listSymbols rt opts'
     else if optParseOnly opts'
     then do
       result <- parseFile (optInput opts')
@@ -161,26 +218,27 @@ main = do
           TIO.putStrLn $ "Error: " <> err
           exitFailure
         Right n -> do
-          TIO.putStrLn $ "Parsed " <> T.pack (show n) <> " lines"
+          TIO.putStrLn $ "Parsed "
+            <> T.pack (show n) <> " lines"
           exitSuccess
     else if optScanNct opts'
     then case optSymbol opts' of
       Just sym -> do
-        result <- scanNctForSymbol opts' sym
+        result <- scanNctForSymbol rt opts' sym
         case result of
           Left err -> do
             TIO.putStrLn $ "Error: " <> err
             exitFailure
           Right ssr ->
-            outputNctSymbol opts' ssr
+            outputNctSymbol rt opts' ssr
       Nothing -> do
-        result <- scanNctFile (optInput opts')
+        result <- scanNctFile rt (optInput opts')
         case result of
           Left err -> do
             TIO.putStrLn $ "Error: " <> err
             exitFailure
           Right (lineMap, findings) ->
-            outputNct opts' lineMap findings
+            outputNct rt opts' lineMap findings
     else do
       -- Load taint config if provided
       mcfg <- case optTaintConfig opts' of
@@ -188,13 +246,15 @@ main = do
         Just path -> loadTaintConfig path
       case mcfg of
         Left err -> do
-          TIO.putStrLn $ "Error loading taint config: " <> err
+          TIO.putStrLn $
+            "Error loading taint config: " <> err
           exitFailure
         Right baseCfg -> do
-          -- Apply CLI flag for STG assumption (--assume-stg-private overrides)
-          let assumeStg = not (optAssumeStgPrivate opts')
-              cfg = baseCfg { tcAssumeStgPublic = assumeStg }
-              auditor = selectAuditor opts' cfg
+          let assumeSec =
+                not (optAssumeSecPrivate opts')
+              cfg = baseCfg
+                { tcAssumeStgPublic = assumeSec }
+              auditor = selectAuditor rt opts' cfg
           result <- auditor (optInput opts')
           case result of
             Left err -> do
@@ -207,15 +267,19 @@ main = do
   where
     emptyConfig = TaintConfig Map.empty True
 
-    selectAuditor opts cfg
-      | needsConfig && optInterProc opts = auditFileInterProcWithConfig cfg
-      | needsConfig                      = auditFileWithConfig cfg
-      | optInterProc opts                = auditFileInterProc
-      | otherwise                        = auditFile
+    selectAuditor rt opts cfg
+      | needsConfig && optInterProc opts =
+          auditFileInterProcWithConfig rt cfg
+      | needsConfig =
+          auditFileWithConfig rt cfg
+      | optInterProc opts =
+          auditFileInterProc rt
+      | otherwise =
+          auditFile rt
       where
-        -- Use config path if we have policies OR non-default STG assumption
-        needsConfig = not (Map.null (tcPolicies cfg))
-                   || not (tcAssumeStgPublic cfg)
+        needsConfig =
+          not (Map.null (tcPolicies cfg))
+          || not (tcAssumeStgPublic cfg)
 
 outputJson :: Options -> AuditResult -> IO ()
 outputJson opts ar =
@@ -231,12 +295,17 @@ outputText opts ar = do
     then pure ()
     else do
       TIO.putStrLn ""
-      TIO.putStrLn $ "Lines checked:    " <> T.pack (show (arLinesChecked ar))
-      TIO.putStrLn $ "Memory accesses:  " <> T.pack (show (arMemoryAccesses ar))
-      TIO.putStrLn $ "Violations:       " <> T.pack (show (length vs))
-      if not (optDisplayUnknown opts) && length vs < length allVs
+      TIO.putStrLn $ "Lines checked:    "
+        <> T.pack (show (arLinesChecked ar))
+      TIO.putStrLn $ "Memory accesses:  "
+        <> T.pack (show (arMemoryAccesses ar))
+      TIO.putStrLn $ "Violations:       "
+        <> T.pack (show (length vs))
+      if not (optDisplayUnknown opts)
+           && length vs < length allVs
         then TIO.putStrLn $ "  (hidden):       "
-               <> T.pack (show (length allVs - length vs))
+               <> T.pack (show
+                    (length allVs - length vs))
                <> " unknown (use -u to show)"
         else pure ()
   if null vs
@@ -245,8 +314,8 @@ outputText opts ar = do
 
 -- | List all function symbols in the assembly file.
 -- With --symbol, lists callees (or callers with --callers).
-listSymbols :: Options -> IO ()
-listSymbols opts = do
+listSymbols :: RuntimeConfig -> Options -> IO ()
+listSymbols rt opts = do
   bs <- BS.readFile (optInput opts)
   case decodeUtf8' bs of
     Left err -> do
@@ -258,42 +327,54 @@ listSymbols opts = do
           TIO.putStrLn "Error: parse failed"
           exitFailure
         Right lns -> do
-          let cg = buildCallGraph lns
+          let cg = buildCallGraph rt lns
           case optSymbol opts of
             Just sym
               | not (symbolExists sym cg) -> do
-                  TIO.putStrLn $ "Error: symbol not found: " <> sym
+                  TIO.putStrLn $
+                    "Error: symbol not found: " <> sym
                   exitFailure
               | optCallers opts -> do
-                  -- Show symbols that can reach this symbol
-                  let callers = Set.toAscList (reachingSymbols sym cg)
+                  let callers = Set.toAscList
+                        (reachingSymbols sym cg)
                   mapM_ TIO.putStrLn callers
                   if optQuiet opts
                     then pure ()
-                    else TIO.putStrLn $ "\n" <> T.pack (show (length callers))
-                           <> " symbols can reach " <> sym
+                    else TIO.putStrLn $
+                      "\n" <> T.pack
+                        (show (length callers))
+                      <> " symbols can reach " <> sym
               | otherwise -> do
-                  -- Show symbols reachable from this symbol
-                  let callees = Set.toAscList (reachableSymbols sym cg)
+                  let callees = Set.toAscList
+                        (reachableSymbols sym cg)
                   mapM_ TIO.putStrLn callees
                   if optQuiet opts
                     then pure ()
-                    else TIO.putStrLn $ "\n" <> T.pack (show (length callees))
-                           <> " symbols reachable from " <> sym
+                    else TIO.putStrLn $
+                      "\n" <> T.pack
+                        (show (length callees))
+                      <> " symbols reachable from "
+                      <> sym
             Nothing -> do
               let syms = Set.toAscList (allSymbols cg)
                   filtered = case optSymbolFilter opts of
                     Nothing -> syms
-                    Just pat -> filter (T.isInfixOf pat) syms
+                    Just pat ->
+                      filter (T.isInfixOf pat) syms
               mapM_ TIO.putStrLn filtered
               if optQuiet opts
                 then pure ()
-                else TIO.putStrLn $ "\n" <> T.pack (show (length filtered))
-                       <> " symbols"
+                else TIO.putStrLn $
+                  "\n" <> T.pack
+                    (show (length filtered))
+                  <> " symbols"
 
--- | NCT scan for a symbol (callees or callers based on options).
-scanNctForSymbol :: Options -> Text -> IO (Either Text SymbolScanResult)
-scanNctForSymbol opts rootSym = do
+-- | NCT scan for a symbol (callees or callers based
+-- on options).
+scanNctForSymbol
+  :: RuntimeConfig -> Options -> Text
+  -> IO (Either Text SymbolScanResult)
+scanNctForSymbol rt opts rootSym = do
   bs <- BS.readFile (optInput opts)
   case decodeUtf8' bs of
     Left err -> pure (Left (T.pack (show err)))
@@ -301,17 +382,19 @@ scanNctForSymbol opts rootSym = do
       case parseAsm src of
         Left _ -> pure (Left "parse failed")
         Right lns -> do
-          let cg = buildCallGraph lns
+          let cg = buildCallGraph rt lns
           if not (symbolExists rootSym cg)
-            then pure (Left ("symbol not found: " <> rootSym))
+            then pure (Left
+              ("symbol not found: " <> rootSym))
             else do
               let syms = if optCallers opts
-                           then reachingSymbols rootSym cg
-                           else reachableSymbols rootSym cg
+                    then reachingSymbols rootSym cg
+                    else reachableSymbols rootSym cg
                   lineMap = buildLineMap lns
-                  allFindings = scanNct lns
+                  allFindings = scanNct rt lns
                   filtered = Map.filterWithKey
-                    (\sym _ -> Set.member sym syms) allFindings
+                    (\sym _ -> Set.member sym syms)
+                    allFindings
               pure $ Right $ SymbolScanResult
                 { ssrRootSymbol = rootSym
                 , ssrReachable  = Set.size syms
@@ -319,82 +402,103 @@ scanNctForSymbol opts rootSym = do
                 , ssrFindings   = filtered
                 }
 
--- | Output NCT scan results for a specific symbol and its callees.
-outputNctSymbol :: Options -> SymbolScanResult -> IO ()
-outputNctSymbol opts ssr = do
+-- | Output NCT scan results for a specific symbol
+-- and its callees.
+outputNctSymbol :: RuntimeConfig -> Options
+                -> SymbolScanResult -> IO ()
+outputNctSymbol rt opts ssr = do
   let lineMap = ssrLineMap ssr
       findings = ssrFindings ssr
-      showGhc = optShowGhcRuntime opts
-      isReal = not . isGhcRuntimeFinding lineMap
-      filterFindings = if showGhc then id else filter isReal
-      syms = [(sym, filterFindings fs) | (sym, fs) <- Map.toList findings]
+      showRt = optShowRuntimePat opts
+      filterFn = rtFilterNct rt
+      isRt = filterFn lineMap
+      filterFindings =
+        if showRt then id else filter (not . isRt)
+      syms = [ (sym, filterFindings fs)
+             | (sym, fs) <- Map.toList findings ]
       realSyms = filter (not . null . snd) syms
       total = sum (map (length . snd) realSyms)
   if optNctDetail opts
-    then mapM_ (printNctDetail showGhc lineMap) realSyms
-    else mapM_ (printNctSummary showGhc lineMap) realSyms
+    then mapM_ (printNctDetail showRt isRt) realSyms
+    else mapM_ (printNctSummary showRt isRt) realSyms
   if optQuiet opts
     then pure ()
     else do
       TIO.putStrLn ""
-      TIO.putStrLn $ "Root symbol:       " <> ssrRootSymbol ssr
-      TIO.putStrLn $ "Reachable symbols: " <> T.pack (show (ssrReachable ssr))
-      TIO.putStrLn $ "With findings:     " <> T.pack (show (length realSyms))
-      TIO.putStrLn $ "NCT findings:      " <> T.pack (show total)
+      TIO.putStrLn $ "Root symbol:       "
+        <> ssrRootSymbol ssr
+      TIO.putStrLn $ "Reachable symbols: "
+        <> T.pack (show (ssrReachable ssr))
+      TIO.putStrLn $ "With findings:     "
+        <> T.pack (show (length realSyms))
+      TIO.putStrLn $ "NCT findings:      "
+        <> T.pack (show total)
   if total == 0
     then exitSuccess
     else exitFailure
 
 -- | Output NCT scan results.
-outputNct :: Options -> LineMap -> Map.Map Text [NctFinding] -> IO ()
-outputNct opts lineMap findings = do
-  let showGhc = optShowGhcRuntime opts
-      isReal = not . isGhcRuntimeFinding lineMap
-      -- Filter findings per symbol
-      filterFindings = if showGhc then id else filter isReal
-      syms = [(sym, filterFindings fs) | (sym, fs) <- Map.toList findings]
-      -- Filter to symbols with at least one finding
+outputNct :: RuntimeConfig -> Options -> LineMap
+          -> Map.Map Text [NctFinding] -> IO ()
+outputNct rt opts lineMap findings = do
+  let showRt = optShowRuntimePat opts
+      filterFn = rtFilterNct rt
+      isRt = filterFn lineMap
+      filterFindings =
+        if showRt then id else filter (not . isRt)
+      syms = [ (sym, filterFindings fs)
+             | (sym, fs) <- Map.toList findings ]
       realSyms = filter (not . null . snd) syms
       total = sum (map (length . snd) realSyms)
   if optNctDetail opts
-    then mapM_ (printNctDetail showGhc lineMap) realSyms
-    else mapM_ (printNctSummary showGhc lineMap) realSyms
+    then mapM_ (printNctDetail showRt isRt) realSyms
+    else mapM_ (printNctSummary showRt isRt) realSyms
   if optQuiet opts
     then pure ()
     else do
       TIO.putStrLn ""
-      TIO.putStrLn $ "Functions scanned: " <> T.pack (show (length realSyms))
-      TIO.putStrLn $ "NCT findings:      " <> T.pack (show total)
+      TIO.putStrLn $ "Functions scanned: "
+        <> T.pack (show (length realSyms))
+      TIO.putStrLn $ "NCT findings:      "
+        <> T.pack (show total)
   if total == 0
     then exitSuccess
     else exitFailure
 
-printNctSummary :: Bool -> LineMap -> (Text, [NctFinding]) -> IO ()
-printNctSummary showGhc lineMap (sym, fs) = do
-  TIO.putStrLn $ sym <> ": " <> T.pack (show (length fs))
-  mapM_ (printFindingIndented showGhc lineMap) fs
+printNctSummary :: Bool -> (NctFinding -> Bool)
+                -> (Text, [NctFinding]) -> IO ()
+printNctSummary showRt isRt (sym, fs) = do
+  TIO.putStrLn $ sym <> ": "
+    <> T.pack (show (length fs))
+  mapM_ (printFindingIndented showRt isRt) fs
 
-printFindingIndented :: Bool -> LineMap -> NctFinding -> IO ()
-printFindingIndented showGhc lineMap f =
-  let isGhc = isGhcRuntimeFinding lineMap f
+printFindingIndented :: Bool -> (NctFinding -> Bool)
+                     -> NctFinding -> IO ()
+printFindingIndented showRt isRt f =
+  let rtMatch = isRt f
       content = T.pack (show (nctLine f)) <> ": "
-             <> nctReasonText (nctReason f) <> ": " <> instrText (nctInstr f)
-      line = if showGhc && isGhc
-             then "  (ghc runtime) " <> content
+        <> nctReasonText (nctReason f) <> ": "
+        <> instrText (nctInstr f)
+      line = if showRt && rtMatch
+             then "  (runtime) " <> content
              else "  " <> content
   in  TIO.putStrLn line
 
-printNctDetail :: Bool -> LineMap -> (Text, [NctFinding]) -> IO ()
-printNctDetail showGhc lineMap (sym, fs) =
-  mapM_ (printFinding showGhc lineMap sym) fs
+printNctDetail :: Bool -> (NctFinding -> Bool)
+               -> (Text, [NctFinding]) -> IO ()
+printNctDetail showRt isRt (sym, fs) =
+  mapM_ (printFinding showRt isRt sym) fs
 
-printFinding :: Bool -> LineMap -> Text -> NctFinding -> IO ()
-printFinding showGhc lineMap sym f =
-  let isGhc = isGhcRuntimeFinding lineMap f
-      content = sym <> ":" <> T.pack (show (nctLine f)) <> ": "
-             <> nctReasonText (nctReason f) <> ": " <> instrText (nctInstr f)
-      line = if showGhc && isGhc
-             then "(ghc runtime) " <> content
+printFinding :: Bool -> (NctFinding -> Bool)
+             -> Text -> NctFinding -> IO ()
+printFinding showRt isRt sym f =
+  let rtMatch = isRt f
+      content = sym <> ":"
+        <> T.pack (show (nctLine f)) <> ": "
+        <> nctReasonText (nctReason f) <> ": "
+        <> instrText (nctInstr f)
+      line = if showRt && rtMatch
+             then "(runtime) " <> content
              else content
   in  TIO.putStrLn line
 
@@ -410,10 +514,11 @@ instrText instr = T.pack (show instr)
 
 -- | Filter violations based on options.
 -- By default, only secret violations are shown.
-filterViolations :: Options -> [Violation] -> [Violation]
+filterViolations :: Options -> [Violation]
+                 -> [Violation]
 filterViolations opts
   | optDisplayUnknown opts = id
-  | otherwise              = filter (isSecretViolation . vReason)
+  | otherwise = filter (isSecretViolation . vReason)
 
 -- | Check if a violation reason is secret (not unknown).
 isSecretViolation :: ViolationReason -> Bool
@@ -422,48 +527,22 @@ isSecretViolation r = case r of
   SecretIndex _  -> True
   UnknownBase _  -> False
   UnknownIndex _ -> False
-  NonConstOffset -> True  -- Treat as secret-level concern
+  NonConstOffset -> True
 
 printViolation :: Violation -> IO ()
 printViolation v = TIO.putStrLn $
-  vSymbol v <> ":" <> T.pack (show (vLine v)) <> ": " <> reasonText (vReason v)
+  vSymbol v <> ":" <> T.pack (show (vLine v))
+  <> ": " <> reasonText (vReason v)
 
 reasonText :: ViolationReason -> Text
 reasonText r = case r of
-  SecretBase reg   -> "secret base register " <> regName reg
-  SecretIndex reg  -> "secret index register " <> regName reg
-  UnknownBase reg  -> "unknown base register " <> regName reg
-  UnknownIndex reg -> "unknown index register " <> regName reg
-  NonConstOffset   -> "non-constant offset without masking"
-
--- | Z-encode a human-readable Haskell symbol for GHC assembly lookup.
---
--- Input format: @\<package\>:\<Module.Path\>:\<identifier\>@
---
--- Output: @_\<z-pkg\>_\<z-mod\>_\<z-id\>_info$def@
-zEncodeSymbol :: Text -> Either Text Text
-zEncodeSymbol input =
-  case T.splitOn ":" input of
-    [pkg, modPath, ident] ->
-      let encoded = T.intercalate "_"
-            [zEncodePart pkg, zEncodePart modPath, zEncodePart ident]
-      in  Right ("_" <> encoded <> "_info$def")
-    parts ->
-      Left $ "Invalid symbol format: expected <package>:<Module.Path>:<id>, \
-             \got " <> T.pack (show (length parts)) <> " parts"
-
--- | Z-encode a single component (package, module path, or identifier).
--- See GHC's compiler/GHC/Utils/Encoding.hs for the full encoding table.
-zEncodePart :: Text -> Text
-zEncodePart = T.concatMap encodeChar
-  where
-    encodeChar c = case c of
-      '-'  -> "zm"
-      '.'  -> "zi"
-      '_'  -> "zu"
-      'z'  -> "zz"
-      'Z'  -> "ZZ"
-      '$'  -> "zd"
-      '\'' -> "zq"
-      '#'  -> "zh"
-      _    -> T.singleton c
+  SecretBase reg   ->
+    "secret base register " <> regName reg
+  SecretIndex reg  ->
+    "secret index register " <> regName reg
+  UnknownBase reg  ->
+    "unknown base register " <> regName reg
+  UnknownIndex reg ->
+    "unknown index register " <> regName reg
+  NonConstOffset   ->
+    "non-constant offset without masking"

@@ -24,7 +24,6 @@ module Audit.AArch64.Taint (
   , setTaint
   , getProvenance
   , getKind
-  , publicRoots
   , joinTaintState
   , runDataflow
   , runDataflowWithConfig
@@ -50,6 +49,8 @@ import Audit.AArch64.CFG
   , cfgBlockCount, indexBlock
   , isFunctionLabel
   )
+import Audit.AArch64.Runtime
+  (RuntimeConfig(..), SecondaryStack(..))
 import Audit.AArch64.Types
   ( Reg(..), Instr(..), Line(..), Operand(..), AddrMode(..)
   , Taint(..), joinTaint, Provenance(..), joinProvenance
@@ -68,7 +69,7 @@ import Data.Text (Text)
 -- | Taint state: maps registers to their publicness, plus stack slots.
 -- Also tracks provenance for upgrading Unknown to Public when provable,
 -- and register kinds (pointer vs scalar) for safe provenance upgrades.
--- Tracks both hardware stack (SP) and STG stack (X20) slots separately.
+-- Tracks both hardware stack (SP) and secondary stack slots separately.
 -- A coarse heap bucket captures taint for non-stack memory accesses.
 -- A refined heap slot map tracks [base, #imm] accesses for public pointers.
 data TaintState = TaintState
@@ -85,11 +86,11 @@ data TaintState = TaintState
   , tsStackKind   :: !(IntMap RegKind)
     -- ^ Stack slot kinds (keyed by SP offset)
   , tsStgStack    :: !(IntMap Taint)
-    -- ^ STG stack slot taints (keyed by X20 offset)
+    -- ^ Secondary stack slot taints (keyed by base reg offset)
   , tsStgStackProv :: !(IntMap Provenance)
-    -- ^ STG stack slot provenance (keyed by X20 offset)
+    -- ^ Secondary stack slot provenance
   , tsStgStackKind :: !(IntMap RegKind)
-    -- ^ STG stack slot kinds (keyed by X20 offset)
+    -- ^ Secondary stack slot kinds
   , tsHeapTaint   :: !Taint
     -- ^ Coarse heap taint bucket (joined from all non-stack stores)
   , tsHeapProv    :: !Provenance
@@ -99,40 +100,20 @@ data TaintState = TaintState
   , tsHeapSlots   :: !(Map (Reg, Int) (Taint, Provenance, RegKind))
     -- ^ Refined heap slots keyed by (base register, offset)
   , tsAssumeStgPublic :: !Bool
-    -- ^ Assume untracked STG stack slots are public pointers
+    -- ^ Assume untracked secondary stack slots are public pointers
   } deriving (Eq, Show)
 
--- | GHC 9.10.3 AArch64 public root registers.
---
--- These are known to be public (derived from stack/heap pointers or
--- constants):
---
--- - SP: hardware stack pointer
--- - X29/FP: frame pointer
--- - X19: GHC Base register
--- - X20: GHC Sp (STG stack pointer)
--- - X21: GHC Hp (heap pointer)
--- - X28: GHC SpLim (stack limit)
--- - X18: TLS/platform register (Darwin)
--- - XZR/WZR: zero registers
-publicRoots :: [Reg]
-publicRoots =
-  [ SP, X29  -- Hardware stack/frame pointers
-  , X19      -- GHC BaseReg (capabilities/TSO pointer)
-  , X20      -- GHC Sp (STG stack pointer)
-  , X21      -- GHC Hp (heap pointer)
-  , X22      -- GHC HpLim (heap limit)
-  , X28      -- GHC SpLim (stack limit)
-  , X18      -- TLS (Darwin platform register)
-  , XZR, WZR -- Zero registers
-  ]
+-- | Check if a register is a secondary stack base register.
+isSecStackBase :: RuntimeConfig -> Reg -> Bool
+isSecStackBase rt r = case rtSecondaryStack rt of
+  Nothing -> False
+  Just ss -> ssBaseReg ss == r
 
--- | Empty taint state (no known taints).
--- Assumes STG stack slots are public by default.
-emptyTaintState :: TaintState
-emptyTaintState = emptyTaintStateWith True
+-- | Check if a register is in the public roots.
+isPublicRoot :: RuntimeConfig -> Reg -> Bool
+isPublicRoot rt r = r `elem` rtPublicRoots rt
 
--- | Empty taint state with configurable STG assumption.
+-- | Empty taint state with configurable secondary stack assumption.
 emptyTaintStateWith :: Bool -> TaintState
 emptyTaintStateWith assumeStgPublic = TaintState
   { tsRegs            = Map.empty
@@ -154,44 +135,56 @@ emptyTaintStateWith assumeStgPublic = TaintState
 -- | Initial taint state with public roots marked.
 -- Public roots are marked as Ptr kind (they are pointers).
 -- Heap bucket starts Unknown (conservative for untracked memory).
--- Assumes STG stack slots are public by default.
-initTaintState :: TaintState
-initTaintState = initTaintStateWith True
+initTaintState :: RuntimeConfig -> TaintState
+initTaintState rt = initTaintStateWith rt assumeStg
+  where
+    assumeStg = case rtSecondaryStack rt of
+      Nothing -> False
+      Just ss -> ssAssumePublic ss
 
--- | Initial taint state with configurable STG assumption.
-initTaintStateWith :: Bool -> TaintState
-initTaintStateWith assumeStgPublic = TaintState
-  { tsRegs            = Map.fromList [(r, Public) | r <- publicRoots]
-  , tsStack           = IM.empty
-  , tsProv            = Map.fromList [(r, ProvPublic) | r <- publicRoots]
-  , tsStackProv       = IM.empty
-  , tsKind            = Map.fromList [(r, KindPtr) | r <- publicRoots]
-  , tsStackKind       = IM.empty
-  , tsStgStack        = IM.empty
-  , tsStgStackProv    = IM.empty
-  , tsStgStackKind    = IM.empty
-  , tsHeapTaint       = Unknown
-  , tsHeapProv        = ProvUnknown
-  , tsHeapKind        = KindUnknown
-  , tsHeapSlots       = Map.empty
-  , tsAssumeStgPublic = assumeStgPublic
-  }
+-- | Initial taint state with configurable secondary stack assumption.
+initTaintStateWith :: RuntimeConfig -> Bool -> TaintState
+initTaintStateWith rt assumeStgPublic =
+  let roots = rtPublicRoots rt
+  in  TaintState
+    { tsRegs            = Map.fromList
+        [(r, Public) | r <- roots]
+    , tsStack           = IM.empty
+    , tsProv            = Map.fromList
+        [(r, ProvPublic) | r <- roots]
+    , tsStackProv       = IM.empty
+    , tsKind            = Map.fromList
+        [(r, KindPtr) | r <- roots]
+    , tsStackKind       = IM.empty
+    , tsStgStack        = IM.empty
+    , tsStgStackProv    = IM.empty
+    , tsStgStackKind    = IM.empty
+    , tsHeapTaint       = Unknown
+    , tsHeapProv        = ProvUnknown
+    , tsHeapKind        = KindUnknown
+    , tsHeapSlots       = Map.empty
+    , tsAssumeStgPublic = assumeStgPublic
+    }
 
--- | Seed argument registers and STG stack slots according to policy.
--- Secret registers are marked Secret with ProvUnknown.
--- Public registers are marked Public with ProvPublic.
--- Secret pointee registers are marked Public/ProvSecretData/KindPtr.
--- If a register/slot appears in multiple lists, secret takes precedence.
-seedArgs :: ArgPolicy -> TaintState -> TaintState
-seedArgs policy st =
-  let -- Apply public first, then secret pointee, then secret (so secret wins)
+-- | Seed argument registers and secondary stack slots
+-- according to policy.
+seedArgs :: RuntimeConfig -> ArgPolicy -> TaintState
+         -> TaintState
+seedArgs rt policy st =
+  let -- Apply public first, then secret pointee, then secret
       st1 = Set.foldr markPublic st (apPublic policy)
-      st2 = Set.foldr markSecretPointee st1 (apSecretPointee policy)
+      st2 = Set.foldr markSecretPointee st1
+              (apSecretPointee policy)
       st3 = Set.foldr markSecret st2 (apSecret policy)
-      -- Seed STG stack slots
-      st4 = Set.foldr markStgPublic st3 (apStgPublic policy)
-      st5 = Set.foldr markStgSecret st4 (apStgSecret policy)
-  in  st5
+      -- Seed secondary stack slots (conditional)
+      st4 = case rtSecondaryStack rt of
+        Nothing -> st3
+        Just _  ->
+          let st4' = Set.foldr markStgPublic st3
+                       (apStgPublic policy)
+          in  Set.foldr markStgSecret st4'
+                (apStgSecret policy)
+  in  st4
   where
     markPublic r s = s
       { tsRegs = Map.insert r Public (tsRegs s)
@@ -207,14 +200,20 @@ seedArgs policy st =
       , tsProv = Map.insert r ProvUnknown (tsProv s)
       }
     markStgPublic off s = s
-      { tsStgStack     = IM.insert off Public (tsStgStack s)
-      , tsStgStackProv = IM.insert off ProvPublic (tsStgStackProv s)
-      , tsStgStackKind = IM.insert off KindScalar (tsStgStackKind s)
+      { tsStgStack     =
+          IM.insert off Public (tsStgStack s)
+      , tsStgStackProv =
+          IM.insert off ProvPublic (tsStgStackProv s)
+      , tsStgStackKind =
+          IM.insert off KindScalar (tsStgStackKind s)
       }
     markStgSecret off s = s
-      { tsStgStack     = IM.insert off Secret (tsStgStack s)
-      , tsStgStackProv = IM.insert off ProvUnknown (tsStgStackProv s)
-      , tsStgStackKind = IM.insert off KindScalar (tsStgStackKind s)
+      { tsStgStack     =
+          IM.insert off Secret (tsStgStack s)
+      , tsStgStackProv =
+          IM.insert off ProvUnknown (tsStgStackProv s)
+      , tsStgStackKind =
+          IM.insert off KindScalar (tsStgStackKind s)
       }
 
 -- | Get the taint of a register.
@@ -223,266 +222,312 @@ getTaint r st = Map.findWithDefault Unknown r (tsRegs st)
 
 -- | Get the provenance of a register.
 getProvenance :: Reg -> TaintState -> Provenance
-getProvenance r st = Map.findWithDefault ProvUnknown r (tsProv st)
+getProvenance r st =
+  Map.findWithDefault ProvUnknown r (tsProv st)
 
 -- | Get the kind of a register.
 getKind :: Reg -> TaintState -> RegKind
-getKind r st = Map.findWithDefault KindUnknown r (tsKind st)
+getKind r st =
+  Map.findWithDefault KindUnknown r (tsKind st)
 
 -- | Analyze a single line, updating taint state.
-analyzeLine :: Line -> TaintState -> TaintState
-analyzeLine l st = case lineInstr l of
+analyzeLine :: RuntimeConfig -> Line -> TaintState
+            -> TaintState
+analyzeLine rt l st = case lineInstr l of
   Nothing    -> st
-  Just instr -> transfer instr st
+  Just instr -> transfer rt instr st
 
 -- | Analyze a basic block, threading taint state through.
-analyzeBlock :: [Line] -> TaintState -> TaintState
-analyzeBlock lns st = foldl' (flip analyzeLine) st lns
+analyzeBlock :: RuntimeConfig -> [Line] -> TaintState
+             -> TaintState
+analyzeBlock rt lns st =
+  foldl' (flip (analyzeLine rt)) st lns
 
 -- | Transfer function for taint analysis.
---
--- For each instruction, determine how it affects register taints.
--- Also tracks provenance for upgrading Unknown bases.
-transfer :: Instr -> TaintState -> TaintState
-transfer instr st = case instr of
+transfer :: RuntimeConfig -> Instr -> TaintState
+         -> TaintState
+transfer rt instr st = case instr of
   -- Move: destination gets source taint, provenance, and kind
   Mov dst op ->
-    setTaintProvKind dst (operandTaint op st) (operandProv op st)
-                     (operandKind op st) st
+    setTaintProvKind dst (operandTaint op st)
+      (operandProv op st) (operandKind op st) st
   Movz dst _ _ ->
-    setTaintProvKind dst Public ProvPublic KindScalar st  -- Immediate is scalar
-  Movk _ _ _ -> st  -- Keeps existing value, modifies bits
+    setTaintProvKind dst Public ProvPublic KindScalar st
+  Movk _ _ _ -> st
   Movn dst _ _ ->
-    setTaintProvKind dst Public ProvPublic KindScalar st  -- Immediate is scalar
+    setTaintProvKind dst Public ProvPublic KindScalar st
 
-  -- Arithmetic: result is join of operand taints/provenances
-  -- Clear stack map if SP is modified (offsets become stale)
-  -- For X20 with immediate operand, shift STG stack map instead of clearing
-  -- Pointer arithmetic (ptr + imm) preserves pointer kind
+  -- Arithmetic
   Add dst r1 op ->
     let t = join2 (getTaint r1 st) (operandTaint op st)
-        p = provJoin2 (getProvenance r1 st) (operandProv op st)
+        p = provJoin2 (getProvenance r1 st)
+              (operandProv op st)
         k = pointerArithKind r1 op st
-    in  updateWithX20ShiftAdd dst r1 op t p k st
+    in  updateWithSecStackShiftAdd rt dst r1 op t p k st
   Sub dst r1 op ->
     let t = join2 (getTaint r1 st) (operandTaint op st)
-        p = provJoin2 (getProvenance r1 st) (operandProv op st)
+        p = provJoin2 (getProvenance r1 st)
+              (operandProv op st)
         k = pointerArithKind r1 op st
-    in  updateWithX20ShiftSub dst r1 op t p k st
+    in  updateWithSecStackShiftSub rt dst r1 op t p k st
   Adds dst r1 op ->
     let t = join2 (getTaint r1 st) (operandTaint op st)
-        p = provJoin2 (getProvenance r1 st) (operandProv op st)
+        p = provJoin2 (getProvenance r1 st)
+              (operandProv op st)
         k = pointerArithKind r1 op st
-    in  updateWithX20ShiftAdd dst r1 op t p k st
+    in  updateWithSecStackShiftAdd rt dst r1 op t p k st
   Subs dst r1 op ->
     let t = join2 (getTaint r1 st) (operandTaint op st)
-        p = provJoin2 (getProvenance r1 st) (operandProv op st)
+        p = provJoin2 (getProvenance r1 st)
+              (operandProv op st)
         k = pointerArithKind r1 op st
-    in  updateWithX20ShiftSub dst r1 op t p k st
+    in  updateWithSecStackShiftSub rt dst r1 op t p k st
   Adc dst r1 r2 ->
     let t = join2 (getTaint r1 st) (getTaint r2 st)
-        p = provJoin2 (getProvenance r1 st) (getProvenance r2 st)
+        p = provJoin2 (getProvenance r1 st)
+              (getProvenance r2 st)
     in  setTaintProvKind dst t p KindScalar st
   Adcs dst r1 r2 ->
     let t = join2 (getTaint r1 st) (getTaint r2 st)
-        p = provJoin2 (getProvenance r1 st) (getProvenance r2 st)
+        p = provJoin2 (getProvenance r1 st)
+              (getProvenance r2 st)
     in  setTaintProvKind dst t p KindScalar st
   Sbc dst r1 r2 ->
     let t = join2 (getTaint r1 st) (getTaint r2 st)
-        p = provJoin2 (getProvenance r1 st) (getProvenance r2 st)
+        p = provJoin2 (getProvenance r1 st)
+              (getProvenance r2 st)
     in  setTaintProvKind dst t p KindScalar st
   Neg dst op ->
-    setTaintProvKind dst (operandTaint op st) (operandProv op st) KindScalar st
+    setTaintProvKind dst (operandTaint op st)
+      (operandProv op st) KindScalar st
   Negs dst op ->
-    setTaintProvKind dst (operandTaint op st) (operandProv op st) KindScalar st
+    setTaintProvKind dst (operandTaint op st)
+      (operandProv op st) KindScalar st
   Mul dst r1 r2 ->
     let t = join2 (getTaint r1 st) (getTaint r2 st)
-        p = provJoin2 (getProvenance r1 st) (getProvenance r2 st)
+        p = provJoin2 (getProvenance r1 st)
+              (getProvenance r2 st)
     in  setTaintProvKind dst t p KindScalar st
   Mneg dst r1 r2 ->
     let t = join2 (getTaint r1 st) (getTaint r2 st)
-        p = provJoin2 (getProvenance r1 st) (getProvenance r2 st)
+        p = provJoin2 (getProvenance r1 st)
+              (getProvenance r2 st)
     in  setTaintProvKind dst t p KindScalar st
   Madd dst r1 r2 r3 ->
-    let t = join3 (getTaint r1 st) (getTaint r2 st) (getTaint r3 st)
-        p = provJoin3 (getProvenance r1 st) (getProvenance r2 st)
-                      (getProvenance r3 st)
+    let t = join3 (getTaint r1 st) (getTaint r2 st)
+              (getTaint r3 st)
+        p = provJoin3 (getProvenance r1 st)
+              (getProvenance r2 st)
+              (getProvenance r3 st)
     in  setTaintProvKind dst t p KindScalar st
   Msub dst r1 r2 r3 ->
-    let t = join3 (getTaint r1 st) (getTaint r2 st) (getTaint r3 st)
-        p = provJoin3 (getProvenance r1 st) (getProvenance r2 st)
-                      (getProvenance r3 st)
+    let t = join3 (getTaint r1 st) (getTaint r2 st)
+              (getTaint r3 st)
+        p = provJoin3 (getProvenance r1 st)
+              (getProvenance r2 st)
+              (getProvenance r3 st)
     in  setTaintProvKind dst t p KindScalar st
   Umulh dst r1 r2 ->
     let t = join2 (getTaint r1 st) (getTaint r2 st)
-        p = provJoin2 (getProvenance r1 st) (getProvenance r2 st)
+        p = provJoin2 (getProvenance r1 st)
+              (getProvenance r2 st)
     in  setTaintProvKind dst t p KindScalar st
   Smulh dst r1 r2 ->
     let t = join2 (getTaint r1 st) (getTaint r2 st)
-        p = provJoin2 (getProvenance r1 st) (getProvenance r2 st)
+        p = provJoin2 (getProvenance r1 st)
+              (getProvenance r2 st)
     in  setTaintProvKind dst t p KindScalar st
   Udiv dst r1 r2 ->
     let t = join2 (getTaint r1 st) (getTaint r2 st)
-        p = provJoin2 (getProvenance r1 st) (getProvenance r2 st)
+        p = provJoin2 (getProvenance r1 st)
+              (getProvenance r2 st)
     in  setTaintProvKind dst t p KindScalar st
   Sdiv dst r1 r2 ->
     let t = join2 (getTaint r1 st) (getTaint r2 st)
-        p = provJoin2 (getProvenance r1 st) (getProvenance r2 st)
+        p = provJoin2 (getProvenance r1 st)
+              (getProvenance r2 st)
     in  setTaintProvKind dst t p KindScalar st
 
-  -- Logical: result is join of operand taints/provenances
-  -- Special case: pointer untagging preserves ProvPublic and KindPtr
+  -- Logical: special case for pointer untagging
   And dst r1 op ->
     let t = join2 (getTaint r1 st) (operandTaint op st)
-        p = provJoin2 (getProvenance r1 st) (operandProv op st)
+        p = provJoin2 (getProvenance r1 st)
+              (operandProv op st)
         srcProv = getProvenance r1 st
         srcKind = getKind r1 st
-        isUntag = isPointerUntagMask op
-        -- Pointer untagging: preserve provenance and kind if source was Ptr
-        p' = if isUntag && srcProv == ProvPublic then ProvPublic else p
-        k  = if isUntag && srcKind == KindPtr then KindPtr else KindScalar
+        isUntag = isPointerUntagMask rt op
+        p' = if isUntag && srcProv == ProvPublic
+             then ProvPublic else p
+        k  = if isUntag && srcKind == KindPtr
+             then KindPtr else KindScalar
     in  setTaintProvKind dst t p' k st
   Orr dst r1 op ->
     let t = join2 (getTaint r1 st) (operandTaint op st)
-        p = provJoin2 (getProvenance r1 st) (operandProv op st)
+        p = provJoin2 (getProvenance r1 st)
+              (operandProv op st)
     in  setTaintProvKind dst t p KindScalar st
   Eor dst r1 op ->
     let t = join2 (getTaint r1 st) (operandTaint op st)
-        p = provJoin2 (getProvenance r1 st) (operandProv op st)
+        p = provJoin2 (getProvenance r1 st)
+              (operandProv op st)
     in  setTaintProvKind dst t p KindScalar st
   Bic dst r1 op ->
     let t = join2 (getTaint r1 st) (operandTaint op st)
-        p = provJoin2 (getProvenance r1 st) (operandProv op st)
+        p = provJoin2 (getProvenance r1 st)
+              (operandProv op st)
     in  setTaintProvKind dst t p KindScalar st
   Mvn dst op ->
-    setTaintProvKind dst (operandTaint op st) (operandProv op st) KindScalar st
-  Tst _ _ -> st  -- No destination
+    setTaintProvKind dst (operandTaint op st)
+      (operandProv op st) KindScalar st
+  Tst _ _ -> st
 
   -- Shifts: result is scalar
   Lsl dst r1 op ->
     let t = join2 (getTaint r1 st) (operandTaint op st)
-        p = provJoin2 (getProvenance r1 st) (operandProv op st)
+        p = provJoin2 (getProvenance r1 st)
+              (operandProv op st)
     in  setTaintProvKind dst t p KindScalar st
   Lsr dst r1 op ->
     let t = join2 (getTaint r1 st) (operandTaint op st)
-        p = provJoin2 (getProvenance r1 st) (operandProv op st)
+        p = provJoin2 (getProvenance r1 st)
+              (operandProv op st)
     in  setTaintProvKind dst t p KindScalar st
   Asr dst r1 op ->
     let t = join2 (getTaint r1 st) (operandTaint op st)
-        p = provJoin2 (getProvenance r1 st) (operandProv op st)
+        p = provJoin2 (getProvenance r1 st)
+              (operandProv op st)
     in  setTaintProvKind dst t p KindScalar st
   Ror dst r1 op ->
     let t = join2 (getTaint r1 st) (operandTaint op st)
-        p = provJoin2 (getProvenance r1 st) (operandProv op st)
+        p = provJoin2 (getProvenance r1 st)
+              (operandProv op st)
     in  setTaintProvKind dst t p KindScalar st
 
   -- Bit manipulation: result is scalar
   Ubfx dst r1 _ _ ->
-    setTaintProvKind dst (getTaint r1 st) (getProvenance r1 st) KindScalar st
+    setTaintProvKind dst (getTaint r1 st)
+      (getProvenance r1 st) KindScalar st
   Sbfx dst r1 _ _ ->
-    setTaintProvKind dst (getTaint r1 st) (getProvenance r1 st) KindScalar st
+    setTaintProvKind dst (getTaint r1 st)
+      (getProvenance r1 st) KindScalar st
   Bfi dst r1 _ _ ->
     let t = join2 (getTaint dst st) (getTaint r1 st)
-        p = provJoin2 (getProvenance dst st) (getProvenance r1 st)
+        p = provJoin2 (getProvenance dst st)
+              (getProvenance r1 st)
     in  setTaintProvKind dst t p KindScalar st
   Extr dst r1 r2 _ ->
     let t = join2 (getTaint r1 st) (getTaint r2 st)
-        p = provJoin2 (getProvenance r1 st) (getProvenance r2 st)
+        p = provJoin2 (getProvenance r1 st)
+              (getProvenance r2 st)
     in  setTaintProvKind dst t p KindScalar st
 
-  -- Address generation: result is public pointer (constant pool / PC-relative)
-  Adr dst _ -> setTaintProvKind dst Public ProvPublic KindPtr st
-  Adrp dst _ -> setTaintProvKind dst Public ProvPublic KindPtr st
+  -- Address generation
+  Adr dst _ ->
+    setTaintProvKind dst Public ProvPublic KindPtr st
+  Adrp dst _ ->
+    setTaintProvKind dst Public ProvPublic KindPtr st
 
-  -- Loads: restore from stack slots if [sp, #imm], else Unknown
-  -- Exception: public roots stay public (GHC spills/restores them)
-  Ldr dst addr -> loadFromStack dst addr st
-  Ldrb dst addr -> loadFromStack dst addr st
-  Ldrh dst addr -> loadFromStack dst addr st
-  Ldrsb dst addr -> loadFromStack dst addr st
-  Ldrsh dst addr -> loadFromStack dst addr st
-  Ldrsw dst addr -> loadFromStack dst addr st
-  Ldur dst addr -> loadFromStack dst addr st
-  Ldp dst1 dst2 addr -> loadPairFromStack dst1 dst2 addr st
+  -- Loads
+  Ldr dst addr -> loadFromStack rt dst addr st
+  Ldrb dst addr -> loadFromStack rt dst addr st
+  Ldrh dst addr -> loadFromStack rt dst addr st
+  Ldrsb dst addr -> loadFromStack rt dst addr st
+  Ldrsh dst addr -> loadFromStack rt dst addr st
+  Ldrsw dst addr -> loadFromStack rt dst addr st
+  Ldur dst addr -> loadFromStack rt dst addr st
+  Ldp dst1 dst2 addr ->
+    loadPairFromStack rt dst1 dst2 addr st
 
-  -- Stores: track stack slot taints for [sp, #imm] patterns
-  Str src addr -> storeToStack src addr st
-  Strb src addr -> storeToStack src addr st
-  Strh src addr -> storeToStack src addr st
-  Stur src addr -> storeToStack src addr st
-  Stp src1 src2 addr -> storePairToStack src1 src2 addr st
+  -- Stores
+  Str src addr -> storeToStack rt src addr st
+  Strb src addr -> storeToStack rt src addr st
+  Strh src addr -> storeToStack rt src addr st
+  Stur src addr -> storeToStack rt src addr st
+  Stp src1 src2 addr ->
+    storePairToStack rt src1 src2 addr st
 
-  -- Acquire/release loads (same as regular loads)
-  Ldar dst addr -> loadFromStack dst addr st
-  Ldarb dst addr -> loadFromStack dst addr st
-  Ldarh dst addr -> loadFromStack dst addr st
+  -- Acquire/release loads
+  Ldar dst addr -> loadFromStack rt dst addr st
+  Ldarb dst addr -> loadFromStack rt dst addr st
+  Ldarh dst addr -> loadFromStack rt dst addr st
 
-  -- Release stores (same as regular stores)
-  Stlr src addr -> storeToStack src addr st
-  Stlrb src addr -> storeToStack src addr st
-  Stlrh src addr -> storeToStack src addr st
+  -- Release stores
+  Stlr src addr -> storeToStack rt src addr st
+  Stlrb src addr -> storeToStack rt src addr st
+  Stlrh src addr -> storeToStack rt src addr st
 
-  -- Exclusive loads (same as regular loads)
-  Ldxr dst addr -> loadFromStack dst addr st
-  Ldxrb dst addr -> loadFromStack dst addr st
-  Ldxrh dst addr -> loadFromStack dst addr st
+  -- Exclusive loads
+  Ldxr dst addr -> loadFromStack rt dst addr st
+  Ldxrb dst addr -> loadFromStack rt dst addr st
+  Ldxrh dst addr -> loadFromStack rt dst addr st
 
-  -- Exclusive stores: status reg is Public scalar, src participates in store
+  -- Exclusive stores
   Stxr status src addr ->
-    let st' = storeToStack src addr st
-    in  setTaintProvKind status Public ProvPublic KindScalar st'
+    let st' = storeToStack rt src addr st
+    in  setTaintProvKind status Public ProvPublic
+          KindScalar st'
   Stxrb status src addr ->
-    let st' = storeToStack src addr st
-    in  setTaintProvKind status Public ProvPublic KindScalar st'
+    let st' = storeToStack rt src addr st
+    in  setTaintProvKind status Public ProvPublic
+          KindScalar st'
   Stxrh status src addr ->
-    let st' = storeToStack src addr st
-    in  setTaintProvKind status Public ProvPublic KindScalar st'
+    let st' = storeToStack rt src addr st
+    in  setTaintProvKind status Public ProvPublic
+          KindScalar st'
 
-  -- Acquire-exclusive loads (same as regular loads)
-  Ldaxr dst addr -> loadFromStack dst addr st
-  Ldaxrb dst addr -> loadFromStack dst addr st
-  Ldaxrh dst addr -> loadFromStack dst addr st
+  -- Acquire-exclusive loads
+  Ldaxr dst addr -> loadFromStack rt dst addr st
+  Ldaxrb dst addr -> loadFromStack rt dst addr st
+  Ldaxrh dst addr -> loadFromStack rt dst addr st
 
-  -- Release-exclusive stores: status reg is Public scalar
+  -- Release-exclusive stores
   Stlxr status src addr ->
-    let st' = storeToStack src addr st
-    in  setTaintProvKind status Public ProvPublic KindScalar st'
+    let st' = storeToStack rt src addr st
+    in  setTaintProvKind status Public ProvPublic
+          KindScalar st'
   Stlxrb status src addr ->
-    let st' = storeToStack src addr st
-    in  setTaintProvKind status Public ProvPublic KindScalar st'
+    let st' = storeToStack rt src addr st
+    in  setTaintProvKind status Public ProvPublic
+          KindScalar st'
   Stlxrh status src addr ->
-    let st' = storeToStack src addr st
-    in  setTaintProvKind status Public ProvPublic KindScalar st'
+    let st' = storeToStack rt src addr st
+    in  setTaintProvKind status Public ProvPublic
+          KindScalar st'
 
-  -- Conditionals: result is scalar (conservative)
+  -- Conditionals
   Cmp _ _ -> st
   Cmn _ _ -> st
   Csel dst r1 r2 _ ->
     let t = join2 (getTaint r1 st) (getTaint r2 st)
-        p = provJoin2 (getProvenance r1 st) (getProvenance r2 st)
+        p = provJoin2 (getProvenance r1 st)
+              (getProvenance r2 st)
         k = joinKind (getKind r1 st) (getKind r2 st)
     in  setTaintProvKind dst t p k st
   Csinc dst r1 r2 _ ->
     let t = join2 (getTaint r1 st) (getTaint r2 st)
-        p = provJoin2 (getProvenance r1 st) (getProvenance r2 st)
+        p = provJoin2 (getProvenance r1 st)
+              (getProvenance r2 st)
     in  setTaintProvKind dst t p KindScalar st
   Csinv dst r1 r2 _ ->
     let t = join2 (getTaint r1 st) (getTaint r2 st)
-        p = provJoin2 (getProvenance r1 st) (getProvenance r2 st)
+        p = provJoin2 (getProvenance r1 st)
+              (getProvenance r2 st)
     in  setTaintProvKind dst t p KindScalar st
   Csneg dst r1 r2 _ ->
     let t = join2 (getTaint r1 st) (getTaint r2 st)
-        p = provJoin2 (getProvenance r1 st) (getProvenance r2 st)
+        p = provJoin2 (getProvenance r1 st)
+              (getProvenance r2 st)
     in  setTaintProvKind dst t p KindScalar st
   Cset dst _ ->
-    setTaintProvKind dst Public ProvPublic KindScalar st  -- Condition flag
+    setTaintProvKind dst Public ProvPublic KindScalar st
   Cinc dst r1 _ ->
-    setTaintProvKind dst (getTaint r1 st) (getProvenance r1 st) KindScalar st
+    setTaintProvKind dst (getTaint r1 st)
+      (getProvenance r1 st) KindScalar st
 
-  -- Branches: no register change
+  -- Branches
   B _ -> st
   BCond _ _ -> st
-  Bl _ -> invalidateCallerSaved st  -- Call may clobber
+  Bl _ -> invalidateCallerSaved st
   Blr _ -> invalidateCallerSaved st
   Br _ -> st
   Ret _ -> st
@@ -495,7 +540,7 @@ transfer instr st = case instr of
   Nop -> st
   Svc _ -> invalidateCallerSaved st
 
-  -- Unknown instruction: conservative
+  -- Unknown instruction
   Other _ _ -> st
 
 -- | Set taint for a register.
@@ -503,97 +548,100 @@ setTaint :: Reg -> Taint -> TaintState -> TaintState
 setTaint r t st = st { tsRegs = Map.insert r t (tsRegs st) }
 
 -- | Set both taint and provenance for a register.
-setTaintProv :: Reg -> Taint -> Provenance -> TaintState -> TaintState
+setTaintProv :: Reg -> Taint -> Provenance -> TaintState
+             -> TaintState
 setTaintProv r t p st = st
   { tsRegs = Map.insert r t (tsRegs st)
   , tsProv = Map.insert r p (tsProv st)
   }
 
 -- | Set taint, provenance, and kind for a register.
-setTaintProvKind :: Reg -> Taint -> Provenance -> RegKind -> TaintState
-                 -> TaintState
+setTaintProvKind :: Reg -> Taint -> Provenance -> RegKind
+                 -> TaintState -> TaintState
 setTaintProvKind r t p k st = st
   { tsRegs = Map.insert r t (tsRegs st)
   , tsProv = Map.insert r p (tsProv st)
   , tsKind = Map.insert r k (tsKind st)
-  -- Clear heap slots keyed by this register (they refer to old value)
-  , tsHeapSlots = Map.filterWithKey (\(base, _) _ -> base /= r) (tsHeapSlots st)
+  , tsHeapSlots = Map.filterWithKey
+      (\(base, _) _ -> base /= r) (tsHeapSlots st)
   }
 
 -- | Set taint for a loaded value from the heap bucket.
--- Public roots always get Public/ProvPublic/KindPtr.
--- Other destinations get the coarse heap taint.
-setTaintLoadHeap :: Reg -> TaintState -> TaintState
-setTaintLoadHeap dst st
-  | isPublicRoot dst = setTaintProvKind dst Public ProvPublic KindPtr st
-  | otherwise        = setTaintProvKind dst (tsHeapTaint st) (tsHeapProv st)
-                         (tsHeapKind st) st
-  where
-    isPublicRoot r = r `elem` publicRoots
+setTaintLoadHeap :: RuntimeConfig -> Reg -> TaintState
+                 -> TaintState
+setTaintLoadHeap rt dst st
+  | isPublicRoot rt dst =
+      setTaintProvKind dst Public ProvPublic KindPtr st
+  | otherwise =
+      setTaintProvKind dst (tsHeapTaint st) (tsHeapProv st)
+        (tsHeapKind st) st
 
--- | Set taint for a loaded value from a refined heap slot if available.
--- If the slot (base, offset) exists in the refined map, use it.
--- Otherwise fall back to the coarse heap bucket.
--- Public roots always get Public/ProvPublic/KindPtr.
-setTaintLoadHeapSlot :: Reg -> Reg -> Int -> TaintState -> TaintState
-setTaintLoadHeapSlot dst base off st
-  | isPublicRoot dst = setTaintProvKind dst Public ProvPublic KindPtr st
+-- | Set taint for a loaded value from a refined heap slot.
+setTaintLoadHeapSlot :: RuntimeConfig -> Reg -> Reg -> Int
+                     -> TaintState -> TaintState
+setTaintLoadHeapSlot rt dst base off st
+  | isPublicRoot rt dst =
+      setTaintProvKind dst Public ProvPublic KindPtr st
   | otherwise = case getHeapSlot base off st of
       Just (t, p, k) -> setTaintProvKind dst t p k st
-      Nothing        -> setTaintProvKind dst (tsHeapTaint st) (tsHeapProv st)
-                          (tsHeapKind st) st
-  where
-    isPublicRoot r = r `elem` publicRoots
+      Nothing -> setTaintProvKind dst (tsHeapTaint st)
+                   (tsHeapProv st) (tsHeapKind st) st
 
 -- | Set taint for a loaded value from a known stack slot.
--- If we have tracked taint/provenance/kind at this offset, use it; else Unknown.
--- Public roots always get Public/ProvPublic/KindPtr.
-setTaintLoadStack :: Reg -> Int -> TaintState -> TaintState
-setTaintLoadStack dst offset st
-  | isPublicRoot dst = setTaintProvKind dst Public ProvPublic KindPtr st
+setTaintLoadStack :: RuntimeConfig -> Reg -> Int
+                  -> TaintState -> TaintState
+setTaintLoadStack rt dst offset st
+  | isPublicRoot rt dst =
+      setTaintProvKind dst Public ProvPublic KindPtr st
   | otherwise =
-      let taint = IM.findWithDefault Unknown offset (tsStack st)
-          prov  = IM.findWithDefault ProvUnknown offset (tsStackProv st)
-          kind  = IM.findWithDefault KindUnknown offset (tsStackKind st)
+      let taint = IM.findWithDefault Unknown offset
+                    (tsStack st)
+          prov  = IM.findWithDefault ProvUnknown offset
+                    (tsStackProv st)
+          kind  = IM.findWithDefault KindUnknown offset
+                    (tsStackKind st)
       in  setTaintProvKind dst taint prov kind st
-  where
-    isPublicRoot r = r `elem` publicRoots
 
 -- | Store taint, provenance, and kind to a stack slot.
-setStackTaintProvKind :: Int -> Taint -> Provenance -> RegKind -> TaintState
-                      -> TaintState
+setStackTaintProvKind :: Int -> Taint -> Provenance
+                      -> RegKind -> TaintState -> TaintState
 setStackTaintProvKind offset t p k st = st
   { tsStack     = IM.insert offset t (tsStack st)
   , tsStackProv = IM.insert offset p (tsStackProv st)
   , tsStackKind = IM.insert offset k (tsStackKind st)
   }
 
--- | Clear all stack slot taints, provenance, and kinds (when SP is modified).
+-- | Clear all stack slot taints (when SP is modified).
 clearStackMap :: TaintState -> TaintState
 clearStackMap st = st
-  { tsStack = IM.empty, tsStackProv = IM.empty, tsStackKind = IM.empty }
-
--- | Store taint, provenance, and kind to an STG stack slot.
-setStgStackTaintProvKind :: Int -> Taint -> Provenance -> RegKind -> TaintState
-                         -> TaintState
-setStgStackTaintProvKind offset t p k st = st
-  { tsStgStack     = IM.insert offset t (tsStgStack st)
-  , tsStgStackProv = IM.insert offset p (tsStgStackProv st)
-  , tsStgStackKind = IM.insert offset k (tsStgStackKind st)
+  { tsStack = IM.empty
+  , tsStackProv = IM.empty
+  , tsStackKind = IM.empty
   }
 
--- | Clear all STG stack slot taints, provenance, and kinds (when X20 changes).
-clearStgStackMap :: TaintState -> TaintState
-clearStgStackMap st = st
-  { tsStgStack = IM.empty, tsStgStackProv = IM.empty, tsStgStackKind = IM.empty }
+-- | Store taint to a secondary stack slot.
+setSecStackTaintProvKind :: Int -> Taint -> Provenance
+                         -> RegKind -> TaintState
+                         -> TaintState
+setSecStackTaintProvKind offset t p k st = st
+  { tsStgStack     = IM.insert offset t (tsStgStack st)
+  , tsStgStackProv = IM.insert offset p
+                       (tsStgStackProv st)
+  , tsStgStackKind = IM.insert offset k
+                       (tsStgStackKind st)
+  }
 
--- | Shift all STG stack slot offsets by a signed delta.
--- Used when x20 is adjusted by a constant: after `sub x20, x20, #16`, the old
--- slot at offset 8 is now at offset 24 relative to the new x20.
--- For `add x20, x20, #imm`, delta should be `-imm`.
--- For `sub x20, x20, #imm`, delta should be `+imm`.
-shiftStgStackMap :: Int -> TaintState -> TaintState
-shiftStgStackMap delta st
+-- | Clear all secondary stack slot taints.
+clearSecStackMap :: TaintState -> TaintState
+clearSecStackMap st = st
+  { tsStgStack = IM.empty
+  , tsStgStackProv = IM.empty
+  , tsStgStackKind = IM.empty
+  }
+
+-- | Shift all secondary stack slot offsets by a signed delta.
+shiftSecStackMap :: Int -> TaintState -> TaintState
+shiftSecStackMap delta st
   | delta == 0 = st
   | otherwise = st
       { tsStgStack     = shiftIM (tsStgStack st)
@@ -601,27 +649,24 @@ shiftStgStackMap delta st
       , tsStgStackKind = shiftIM (tsStgStackKind st)
       }
   where
-    shiftIM im = IM.fromList [(k + delta, v) | (k, v) <- IM.toList im]
+    shiftIM im =
+      IM.fromList [(k + delta, v) | (k, v) <- IM.toList im]
 
--- | Join taint, provenance, and kind into the heap bucket.
--- Used for non-stack stores to propagate secrets through heap memory.
-joinHeapBucket :: Taint -> Provenance -> RegKind -> TaintState -> TaintState
+-- | Join taint into the heap bucket.
+joinHeapBucket :: Taint -> Provenance -> RegKind
+               -> TaintState -> TaintState
 joinHeapBucket t p k st = st
   { tsHeapTaint = joinTaint (tsHeapTaint st) t
   , tsHeapProv  = joinProvenance (tsHeapProv st) p
   , tsHeapKind  = joinKind (tsHeapKind st) k
   }
 
--- | Check if a register qualifies as a public pointer for refined heap tracking.
--- Must be KindPtr with ProvPublic provenance.
+-- | Check if a register is a public pointer for refined heap.
 isPublicPointer :: Reg -> TaintState -> Bool
 isPublicPointer r st =
   getKind r st == KindPtr && getProvenance r st == ProvPublic
 
 -- | Check if a register is a pointer to secret data.
--- Loads through such pointers produce Secret values.
--- Requires the register to be a Public pointer with ProvSecretData provenance.
--- If arithmetic mutates it to a scalar, it's no longer a valid secret pointer.
 isSecretDataPointer :: Reg -> TaintState -> Bool
 isSecretDataPointer r st =
   getTaint r st == Public &&
@@ -629,63 +674,75 @@ isSecretDataPointer r st =
   getProvenance r st == ProvSecretData
 
 -- | Set a heap slot for a (base, offset) pair.
-setHeapSlot :: Reg -> Int -> Taint -> Provenance -> RegKind -> TaintState
-            -> TaintState
+setHeapSlot :: Reg -> Int -> Taint -> Provenance
+            -> RegKind -> TaintState -> TaintState
 setHeapSlot base off t p k st = st
-  { tsHeapSlots = Map.insert (base, off) (t, p, k) (tsHeapSlots st) }
+  { tsHeapSlots = Map.insert (base, off) (t, p, k)
+                    (tsHeapSlots st) }
 
--- | Get a heap slot for a (base, offset) pair, if it exists.
-getHeapSlot :: Reg -> Int -> TaintState -> Maybe (Taint, Provenance, RegKind)
-getHeapSlot base off st = Map.lookup (base, off) (tsHeapSlots st)
+-- | Get a heap slot for a (base, offset) pair.
+getHeapSlot :: Reg -> Int -> TaintState
+            -> Maybe (Taint, Provenance, RegKind)
+getHeapSlot base off st =
+  Map.lookup (base, off) (tsHeapSlots st)
 
--- | Set taint for a loaded value from a known STG stack slot.
--- If we have tracked taint/provenance/kind at this offset, use it.
--- Otherwise, use the STG assumption: if tsAssumeStgPublic is True,
--- untracked slots default to Public/ProvPublic/KindPtr (closure pointers);
--- if False, they default to Unknown/ProvUnknown/KindUnknown.
--- Public roots always get Public/ProvPublic/KindPtr.
-setTaintLoadStgStack :: Reg -> Int -> TaintState -> TaintState
-setTaintLoadStgStack dst offset st
-  | isPublicRoot dst = setTaintProvKind dst Public ProvPublic KindPtr st
+-- | Set taint for a loaded value from a secondary stack slot.
+setTaintLoadSecStack :: RuntimeConfig -> Reg -> Int
+                     -> TaintState -> TaintState
+setTaintLoadSecStack rt dst offset st
+  | isPublicRoot rt dst =
+      setTaintProvKind dst Public ProvPublic KindPtr st
   | otherwise =
       let (defT, defP, defK) = if tsAssumeStgPublic st
             then (Public, ProvPublic, KindPtr)
             else (Unknown, ProvUnknown, KindUnknown)
-          taint = IM.findWithDefault defT offset (tsStgStack st)
-          prov  = IM.findWithDefault defP offset (tsStgStackProv st)
-          kind  = IM.findWithDefault defK offset (tsStgStackKind st)
+          taint = IM.findWithDefault defT offset
+                    (tsStgStack st)
+          prov  = IM.findWithDefault defP offset
+                    (tsStgStackProv st)
+          kind  = IM.findWithDefault defK offset
+                    (tsStgStackKind st)
       in  setTaintProvKind dst taint prov kind st
-  where
-    isPublicRoot r = r `elem` publicRoots
 
--- | Update for Add instruction, shifting STG stack map when x20 += imm.
--- After `add x20, x20, #imm`, old offset O maps to new offset O - imm.
-updateWithX20ShiftAdd :: Reg -> Reg -> Operand -> Taint -> Provenance
-                      -> RegKind -> TaintState -> TaintState
-updateWithX20ShiftAdd dst r1 op t p k st
-  | dst == SP  = clearStackMap (setTaintProvKind dst t p k st)
-  | dst == X20, r1 == X20, OpImm imm <- op =
+-- | Update for Add, shifting secondary stack map when
+-- base += imm.
+updateWithSecStackShiftAdd
+  :: RuntimeConfig -> Reg -> Reg -> Operand
+  -> Taint -> Provenance -> RegKind -> TaintState
+  -> TaintState
+updateWithSecStackShiftAdd rt dst r1 op t p k st
+  | dst == SP =
+      clearStackMap (setTaintProvKind dst t p k st)
+  | isSecStackBase rt dst, r1 == dst, OpImm imm <- op =
       let delta = negate (fromInteger imm)
-      in  shiftStgStackMap delta (setTaintProvKind dst t p k st)
-  | dst == X20 = clearStgStackMap (setTaintProvKind dst t p k st)
-  | otherwise  = setTaintProvKind dst t p k st
+      in  shiftSecStackMap delta
+            (setTaintProvKind dst t p k st)
+  | isSecStackBase rt dst =
+      clearSecStackMap (setTaintProvKind dst t p k st)
+  | otherwise = setTaintProvKind dst t p k st
 
--- | Update for Sub instruction, shifting STG stack map when x20 -= imm.
--- After `sub x20, x20, #imm`, old offset O maps to new offset O + imm.
-updateWithX20ShiftSub :: Reg -> Reg -> Operand -> Taint -> Provenance
-                      -> RegKind -> TaintState -> TaintState
-updateWithX20ShiftSub dst r1 op t p k st
-  | dst == SP  = clearStackMap (setTaintProvKind dst t p k st)
-  | dst == X20, r1 == X20, OpImm imm <- op =
+-- | Update for Sub, shifting secondary stack map when
+-- base -= imm.
+updateWithSecStackShiftSub
+  :: RuntimeConfig -> Reg -> Reg -> Operand
+  -> Taint -> Provenance -> RegKind -> TaintState
+  -> TaintState
+updateWithSecStackShiftSub rt dst r1 op t p k st
+  | dst == SP =
+      clearStackMap (setTaintProvKind dst t p k st)
+  | isSecStackBase rt dst, r1 == dst, OpImm imm <- op =
       let delta = fromInteger imm
-      in  shiftStgStackMap delta (setTaintProvKind dst t p k st)
-  | dst == X20 = clearStgStackMap (setTaintProvKind dst t p k st)
-  | otherwise  = setTaintProvKind dst t p k st
+      in  shiftSecStackMap delta
+            (setTaintProvKind dst t p k st)
+  | isSecStackBase rt dst =
+      clearSecStackMap (setTaintProvKind dst t p k st)
+  | otherwise = setTaintProvKind dst t p k st
 
--- | Track a store to stack if address is [sp, #imm] or [x20, #imm].
--- Pre/post-indexed addressing modifies the base, invalidating the stack map.
-storeToStack :: Reg -> AddrMode -> TaintState -> TaintState
-storeToStack src addr st = case addr of
+-- | Track a store to stack if address matches SP or
+-- secondary stack base.
+storeToStack :: RuntimeConfig -> Reg -> AddrMode
+             -> TaintState -> TaintState
+storeToStack rt src addr st = case addr of
   -- Hardware stack (SP)
   BaseImm SP imm ->
     let off = fromInteger imm
@@ -694,7 +751,6 @@ storeToStack src addr st = case addr of
         k = getKind src st
     in  setStackTaintProvKind off t p k st
   PreIndex SP imm ->
-    -- Store at sp+imm, then SP changes
     let off = fromInteger imm
         t = getTaint src st
         p = getProvenance src st
@@ -702,220 +758,221 @@ storeToStack src addr st = case addr of
         st' = setStackTaintProvKind off t p k st
     in  clearStackMap st'
   PostIndex SP _ ->
-    -- Store at sp, then SP changes (offset 0)
     let t = getTaint src st
         p = getProvenance src st
         k = getKind src st
         st' = setStackTaintProvKind 0 t p k st
     in  clearStackMap st'
-  -- STG stack (X20)
-  BaseImm X20 imm ->
+  -- Secondary stack
+  BaseImm base imm | isSecStackBase rt base ->
     let off = fromInteger imm
         t = getTaint src st
         p = getProvenance src st
         k = getKind src st
-    in  setStgStackTaintProvKind off t p k st
-  PreIndex X20 imm ->
-    -- Store at x20+imm, then x20 = x20 + imm
+    in  setSecStackTaintProvKind off t p k st
+  PreIndex base imm | isSecStackBase rt base ->
     let off = fromInteger imm
         t = getTaint src st
         p = getProvenance src st
         k = getKind src st
         delta = negate (fromInteger imm)
-        st' = setStgStackTaintProvKind off t p k st
-    in  shiftStgStackMap delta st'
-  PostIndex X20 imm ->
-    -- Store at x20, then x20 = x20 + imm
+        st' = setSecStackTaintProvKind off t p k st
+    in  shiftSecStackMap delta st'
+  PostIndex base imm | isSecStackBase rt base ->
     let t = getTaint src st
         p = getProvenance src st
         k = getKind src st
         delta = negate (fromInteger imm)
-        st' = setStgStackTaintProvKind 0 t p k st
-    in  shiftStgStackMap delta st'
-  -- Refined heap slot: [base, #imm] where base is a public pointer
-  BaseImm base imm
-    | isPublicPointer base st ->
-        let off = fromInteger imm
-            t = getTaint src st
-            p = getProvenance src st
-            k = getKind src st
-            -- Update both refined slot and coarse bucket for soundness
-        in  setHeapSlot base off t p k (joinHeapBucket t p k st)
-  -- Other non-stack stores: join source taint into heap bucket only
+        st' = setSecStackTaintProvKind 0 t p k st
+    in  shiftSecStackMap delta st'
+  -- Refined heap slot
+  BaseImm base imm | isPublicPointer base st ->
+    let off = fromInteger imm
+        t = getTaint src st
+        p = getProvenance src st
+        k = getKind src st
+    in  setHeapSlot base off t p k
+          (joinHeapBucket t p k st)
+  -- Other non-stack stores
   _ -> let t = getTaint src st
            p = getProvenance src st
            k = getKind src st
        in  joinHeapBucket t p k st
 
--- | Track a store pair to stack if address is [sp, #imm] or [x20, #imm].
--- Stores src1 at offset and src2 at offset+8.
--- Pre/post-indexed addressing modifies the base, invalidating the stack map.
-storePairToStack :: Reg -> Reg -> AddrMode -> TaintState -> TaintState
-storePairToStack src1 src2 addr st = case addr of
+-- | Track a store pair to stack.
+storePairToStack :: RuntimeConfig -> Reg -> Reg -> AddrMode
+                 -> TaintState -> TaintState
+storePairToStack rt src1 src2 addr st = case addr of
   -- Hardware stack (SP)
   BaseImm SP imm ->
     let off = fromInteger imm
-        t1 = getTaint src1 st; p1 = getProvenance src1 st; k1 = getKind src1 st
-        t2 = getTaint src2 st; p2 = getProvenance src2 st; k2 = getKind src2 st
+        t1 = getTaint src1 st; p1 = getProvenance src1 st
+        k1 = getKind src1 st
+        t2 = getTaint src2 st; p2 = getProvenance src2 st
+        k2 = getKind src2 st
     in  setStackTaintProvKind off t1 p1 k1
           (setStackTaintProvKind (off + 8) t2 p2 k2 st)
   PreIndex SP imm ->
-    -- Store at sp+imm and sp+imm+8, then SP changes
     let off = fromInteger imm
-        t1 = getTaint src1 st; p1 = getProvenance src1 st; k1 = getKind src1 st
-        t2 = getTaint src2 st; p2 = getProvenance src2 st; k2 = getKind src2 st
+        t1 = getTaint src1 st; p1 = getProvenance src1 st
+        k1 = getKind src1 st
+        t2 = getTaint src2 st; p2 = getProvenance src2 st
+        k2 = getKind src2 st
         st' = setStackTaintProvKind off t1 p1 k1
-                (setStackTaintProvKind (off + 8) t2 p2 k2 st)
+                (setStackTaintProvKind (off+8) t2 p2 k2 st)
     in  clearStackMap st'
   PostIndex SP _ ->
-    -- Store at sp and sp+8, then SP changes
-    let t1 = getTaint src1 st; p1 = getProvenance src1 st; k1 = getKind src1 st
-        t2 = getTaint src2 st; p2 = getProvenance src2 st; k2 = getKind src2 st
+    let t1 = getTaint src1 st; p1 = getProvenance src1 st
+        k1 = getKind src1 st
+        t2 = getTaint src2 st; p2 = getProvenance src2 st
+        k2 = getKind src2 st
         st' = setStackTaintProvKind 0 t1 p1 k1
                 (setStackTaintProvKind 8 t2 p2 k2 st)
     in  clearStackMap st'
-  -- STG stack (X20)
-  BaseImm X20 imm ->
+  -- Secondary stack
+  BaseImm base imm | isSecStackBase rt base ->
     let off = fromInteger imm
-        t1 = getTaint src1 st; p1 = getProvenance src1 st; k1 = getKind src1 st
-        t2 = getTaint src2 st; p2 = getProvenance src2 st; k2 = getKind src2 st
-    in  setStgStackTaintProvKind off t1 p1 k1
-          (setStgStackTaintProvKind (off + 8) t2 p2 k2 st)
-  PreIndex X20 imm ->
-    -- Store at x20+imm and x20+imm+8, then x20 = x20 + imm
+        t1 = getTaint src1 st; p1 = getProvenance src1 st
+        k1 = getKind src1 st
+        t2 = getTaint src2 st; p2 = getProvenance src2 st
+        k2 = getKind src2 st
+    in  setSecStackTaintProvKind off t1 p1 k1
+          (setSecStackTaintProvKind (off+8) t2 p2 k2 st)
+  PreIndex base imm | isSecStackBase rt base ->
     let off = fromInteger imm
-        t1 = getTaint src1 st; p1 = getProvenance src1 st; k1 = getKind src1 st
-        t2 = getTaint src2 st; p2 = getProvenance src2 st; k2 = getKind src2 st
+        t1 = getTaint src1 st; p1 = getProvenance src1 st
+        k1 = getKind src1 st
+        t2 = getTaint src2 st; p2 = getProvenance src2 st
+        k2 = getKind src2 st
         delta = negate (fromInteger imm)
-        st' = setStgStackTaintProvKind off t1 p1 k1
-                (setStgStackTaintProvKind (off + 8) t2 p2 k2 st)
-    in  shiftStgStackMap delta st'
-  PostIndex X20 imm ->
-    -- Store at x20 and x20+8, then x20 = x20 + imm
-    let t1 = getTaint src1 st; p1 = getProvenance src1 st; k1 = getKind src1 st
-        t2 = getTaint src2 st; p2 = getProvenance src2 st; k2 = getKind src2 st
+        st' = setSecStackTaintProvKind off t1 p1 k1
+                (setSecStackTaintProvKind (off+8) t2 p2 k2 st)
+    in  shiftSecStackMap delta st'
+  PostIndex base imm | isSecStackBase rt base ->
+    let t1 = getTaint src1 st; p1 = getProvenance src1 st
+        k1 = getKind src1 st
+        t2 = getTaint src2 st; p2 = getProvenance src2 st
+        k2 = getKind src2 st
         delta = negate (fromInteger imm)
-        st' = setStgStackTaintProvKind 0 t1 p1 k1
-                (setStgStackTaintProvKind 8 t2 p2 k2 st)
-    in  shiftStgStackMap delta st'
-  -- Refined heap slot: [base, #imm] where base is a public pointer
-  BaseImm base imm
-    | isPublicPointer base st ->
-        let off = fromInteger imm
-            t1 = getTaint src1 st; p1 = getProvenance src1 st; k1 = getKind src1 st
-            t2 = getTaint src2 st; p2 = getProvenance src2 st; k2 = getKind src2 st
-            -- Update refined slots and coarse bucket
-            st1 = setHeapSlot base off t1 p1 k1 st
-            st2 = setHeapSlot base (off + 8) t2 p2 k2 st1
-        in  joinHeapBucket t1 p1 k1 (joinHeapBucket t2 p2 k2 st2)
-  -- Other non-stack stores: join both sources into heap bucket only
-  _ -> let t1 = getTaint src1 st; p1 = getProvenance src1 st; k1 = getKind src1 st
-           t2 = getTaint src2 st; p2 = getProvenance src2 st; k2 = getKind src2 st
-       in  joinHeapBucket t1 p1 k1 (joinHeapBucket t2 p2 k2 st)
+        st' = setSecStackTaintProvKind 0 t1 p1 k1
+                (setSecStackTaintProvKind 8 t2 p2 k2 st)
+    in  shiftSecStackMap delta st'
+  -- Refined heap slot
+  BaseImm base imm | isPublicPointer base st ->
+    let off = fromInteger imm
+        t1 = getTaint src1 st; p1 = getProvenance src1 st
+        k1 = getKind src1 st
+        t2 = getTaint src2 st; p2 = getProvenance src2 st
+        k2 = getKind src2 st
+        st1 = setHeapSlot base off t1 p1 k1 st
+        st2 = setHeapSlot base (off+8) t2 p2 k2 st1
+    in  joinHeapBucket t1 p1 k1
+          (joinHeapBucket t2 p2 k2 st2)
+  -- Other non-stack stores
+  _ -> let t1 = getTaint src1 st; p1 = getProvenance src1 st
+           k1 = getKind src1 st
+           t2 = getTaint src2 st; p2 = getProvenance src2 st
+           k2 = getKind src2 st
+       in  joinHeapBucket t1 p1 k1
+             (joinHeapBucket t2 p2 k2 st)
 
--- | Load from memory, handling special cases:
--- - [sp, #imm]: restore tracked hardware stack slot taint and provenance
--- - [x20, #imm]: restore tracked STG stack slot taint and provenance
--- - [r, symbol@GOTPAGEOFF]: GOT entry load, result is Public (address)
--- - Other: Unknown unless dst is a public root
--- Pre/post-indexed addressing modifies the base, invalidating the stack map.
-loadFromStack :: Reg -> AddrMode -> TaintState -> TaintState
-loadFromStack dst addr st = case addr of
+-- | Load from memory, handling SP, secondary stack,
+-- GOT entries, secret pointers, and heap.
+loadFromStack :: RuntimeConfig -> Reg -> AddrMode
+              -> TaintState -> TaintState
+loadFromStack rt dst addr st = case addr of
   -- Hardware stack (SP)
-  BaseImm SP imm -> setTaintLoadStack dst (fromInteger imm) st
+  BaseImm SP imm ->
+    setTaintLoadStack rt dst (fromInteger imm) st
   PreIndex SP imm ->
-    -- Load from sp+imm, then sp changes
-    clearStackMap (setTaintLoadStack dst (fromInteger imm) st)
+    clearStackMap
+      (setTaintLoadStack rt dst (fromInteger imm) st)
   PostIndex SP imm ->
-    -- Load first, then clear (SP changes after access)
-    clearStackMap (setTaintLoadStack dst (fromInteger imm) st)
-  -- STG stack (X20)
-  BaseImm X20 imm -> setTaintLoadStgStack dst (fromInteger imm) st
-  PreIndex X20 imm ->
-    -- Load from x20+imm, then x20 = x20 + imm
+    clearStackMap
+      (setTaintLoadStack rt dst (fromInteger imm) st)
+  -- Secondary stack
+  BaseImm base imm | isSecStackBase rt base ->
+    setTaintLoadSecStack rt dst (fromInteger imm) st
+  PreIndex base imm | isSecStackBase rt base ->
     let delta = negate (fromInteger imm)
-    in  shiftStgStackMap delta (setTaintLoadStgStack dst (fromInteger imm) st)
-  PostIndex X20 imm ->
-    -- Load first, then x20 = x20 + imm
+    in  shiftSecStackMap delta
+          (setTaintLoadSecStack rt dst (fromInteger imm) st)
+  PostIndex base imm | isSecStackBase rt base ->
     let delta = negate (fromInteger imm)
-    in  shiftStgStackMap delta (setTaintLoadStgStack dst (fromInteger imm) st)
+    in  shiftSecStackMap delta
+          (setTaintLoadSecStack rt dst (fromInteger imm) st)
   -- Symbol/literal loads
   BaseSymbol _ _ ->
-    setTaintProv dst Public ProvPublic st  -- GOT/PLT entry -> address
+    setTaintProv dst Public ProvPublic st
   Literal _ ->
-    setTaintProv dst Public ProvPublic st  -- PC-relative literal -> address
-  -- Secret data pointer: [base, #imm] where base points to secret data
-  BaseImm base _imm
-    | isSecretDataPointer base st ->
-        setTaintProvKind dst Secret ProvUnknown KindScalar st
-  -- Refined heap slot: [base, #imm] where base is a public pointer
-  BaseImm base imm
-    | isPublicPointer base st ->
-        setTaintLoadHeapSlot dst base (fromInteger imm) st
-  -- Secret data pointer with register offset: [base, xM] variants
-  -- Note: Register-offset modes don't support refined heap slots because
-  -- the offset is dynamic - we can't determine which slot is being accessed.
-  -- These fall through to coarse heap handling if not secret data pointers.
-  BaseReg base _idx
-    | isSecretDataPointer base st ->
-        setTaintProvKind dst Secret ProvUnknown KindScalar st
+    setTaintProv dst Public ProvPublic st
+  -- Secret data pointer: [base, #imm]
+  BaseImm base _imm | isSecretDataPointer base st ->
+    setTaintProvKind dst Secret ProvUnknown KindScalar st
+  -- Refined heap slot
+  BaseImm base imm | isPublicPointer base st ->
+    setTaintLoadHeapSlot rt dst base (fromInteger imm) st
+  -- Secret data pointer with register offset
+  BaseReg base _idx | isSecretDataPointer base st ->
+    setTaintProvKind dst Secret ProvUnknown KindScalar st
   BaseRegShift base _idx _shift
     | isSecretDataPointer base st ->
-        setTaintProvKind dst Secret ProvUnknown KindScalar st
+      setTaintProvKind dst Secret ProvUnknown KindScalar st
   BaseRegExtend base _idx _ext
     | isSecretDataPointer base st ->
-        setTaintProvKind dst Secret ProvUnknown KindScalar st
-  -- Other loads: read from coarse heap bucket
-  _ -> setTaintLoadHeap dst st
+      setTaintProvKind dst Secret ProvUnknown KindScalar st
+  -- Other loads: coarse heap bucket
+  _ -> setTaintLoadHeap rt dst st
 
--- | Load pair from stack if address is [sp, #imm] or [x20, #imm].
--- Loads dst1 from offset and dst2 from offset+8.
--- Pre/post-indexed addressing modifies the base, invalidating the stack map.
-loadPairFromStack :: Reg -> Reg -> AddrMode -> TaintState -> TaintState
-loadPairFromStack dst1 dst2 addr st = case addr of
+-- | Load pair from stack.
+loadPairFromStack :: RuntimeConfig -> Reg -> Reg
+                  -> AddrMode -> TaintState -> TaintState
+loadPairFromStack rt dst1 dst2 addr st = case addr of
   -- Hardware stack (SP)
   BaseImm SP imm ->
     let off = fromInteger imm
-    in  setTaintLoadStack dst1 off (setTaintLoadStack dst2 (off + 8) st)
+    in  setTaintLoadStack rt dst1 off
+          (setTaintLoadStack rt dst2 (off + 8) st)
   PreIndex SP imm ->
-    -- Load from sp+imm and sp+imm+8, then sp changes
     let off = fromInteger imm
-        st' = setTaintLoadStack dst1 off (setTaintLoadStack dst2 (off + 8) st)
+        st' = setTaintLoadStack rt dst1 off
+                (setTaintLoadStack rt dst2 (off + 8) st)
     in  clearStackMap st'
   PostIndex SP imm ->
-    -- Load first, then clear (SP changes after access)
     let off = fromInteger imm
-        st' = setTaintLoadStack dst1 off (setTaintLoadStack dst2 (off + 8) st)
+        st' = setTaintLoadStack rt dst1 off
+                (setTaintLoadStack rt dst2 (off + 8) st)
     in  clearStackMap st'
-  -- STG stack (X20)
-  BaseImm X20 imm ->
+  -- Secondary stack
+  BaseImm base imm | isSecStackBase rt base ->
     let off = fromInteger imm
-    in  setTaintLoadStgStack dst1 off (setTaintLoadStgStack dst2 (off + 8) st)
-  PreIndex X20 imm ->
-    -- Load from x20+imm and x20+imm+8, then x20 = x20 + imm
-    let off = fromInteger imm
-        delta = negate (fromInteger imm)
-        st' = setTaintLoadStgStack dst1 off (setTaintLoadStgStack dst2 (off+8) st)
-    in  shiftStgStackMap delta st'
-  PostIndex X20 imm ->
-    -- Load first, then x20 = x20 + imm
+    in  setTaintLoadSecStack rt dst1 off
+          (setTaintLoadSecStack rt dst2 (off + 8) st)
+  PreIndex base imm | isSecStackBase rt base ->
     let off = fromInteger imm
         delta = negate (fromInteger imm)
-        st' = setTaintLoadStgStack dst1 off (setTaintLoadStgStack dst2 (off+8) st)
-    in  shiftStgStackMap delta st'
-  -- Secret data pointer: [base, #imm] where base points to secret data
-  BaseImm base _imm
-    | isSecretDataPointer base st ->
-        setTaintProvKind dst1 Secret ProvUnknown KindScalar
-          (setTaintProvKind dst2 Secret ProvUnknown KindScalar st)
-  -- Refined heap slot: [base, #imm] where base is a public pointer
-  BaseImm base imm
-    | isPublicPointer base st ->
-        let off = fromInteger imm
-        in  setTaintLoadHeapSlot dst1 base off
-              (setTaintLoadHeapSlot dst2 base (off + 8) st)
-  -- Other loads: read from coarse heap bucket
-  _ -> setTaintLoadHeap dst1 (setTaintLoadHeap dst2 st)
+        st' = setTaintLoadSecStack rt dst1 off
+                (setTaintLoadSecStack rt dst2 (off+8) st)
+    in  shiftSecStackMap delta st'
+  PostIndex base imm | isSecStackBase rt base ->
+    let off = fromInteger imm
+        delta = negate (fromInteger imm)
+        st' = setTaintLoadSecStack rt dst1 off
+                (setTaintLoadSecStack rt dst2 (off+8) st)
+    in  shiftSecStackMap delta st'
+  -- Secret data pointer
+  BaseImm base _imm | isSecretDataPointer base st ->
+    setTaintProvKind dst1 Secret ProvUnknown KindScalar
+      (setTaintProvKind dst2 Secret ProvUnknown
+         KindScalar st)
+  -- Refined heap slot
+  BaseImm base imm | isPublicPointer base st ->
+    let off = fromInteger imm
+    in  setTaintLoadHeapSlot rt dst1 base off
+          (setTaintLoadHeapSlot rt dst2 base (off+8) st)
+  -- Other loads: coarse heap bucket
+  _ -> setTaintLoadHeap rt dst1
+         (setTaintLoadHeap rt dst2 st)
 
 -- | Get taint of an operand.
 operandTaint :: Operand -> TaintState -> Taint
@@ -935,36 +992,30 @@ operandProv op st = case op of
   OpShiftedReg r _  -> getProvenance r st
   OpExtendedReg r _ -> getProvenance r st
   OpLabel _         -> ProvPublic
-  OpAddr _          -> ProvUnknown  -- Address operand provenance is complex
+  OpAddr _          -> ProvUnknown
 
 -- | Get kind of an operand.
 operandKind :: Operand -> TaintState -> RegKind
 operandKind op st = case op of
   OpReg r           -> getKind r st
-  OpImm _           -> KindScalar  -- Immediates are scalar values
+  OpImm _           -> KindScalar
   OpShiftedReg r _  -> getKind r st
   OpExtendedReg r _ -> getKind r st
-  OpLabel _         -> KindPtr     -- Labels are addresses (pointers)
-  OpAddr _          -> KindUnknown -- Address operand kind is complex
+  OpLabel _         -> KindPtr
+  OpAddr _          -> KindUnknown
 
--- | Compute kind for pointer arithmetic (add/sub).
--- If base is a pointer and operand is immediate, result is pointer.
--- Otherwise result is scalar.
+-- | Compute kind for pointer arithmetic.
 pointerArithKind :: Reg -> Operand -> TaintState -> RegKind
 pointerArithKind base op st =
   case op of
     OpImm _ | getKind base st == KindPtr -> KindPtr
     _                                    -> KindScalar
 
--- | Check if operand is a GHC pointer-untagging mask.
--- GHC uses low 3 bits for pointer tagging; this mask clears them.
--- Recognizing this pattern allows whitelisting heap traversal.
-isPointerUntagMask :: Operand -> Bool
-isPointerUntagMask (OpImm imm) =
-  imm == 0xfffffffffffffff8 ||  -- 64-bit mask
-  imm == 0xfffffff8 ||          -- 32-bit mask
-  imm == -8                     -- signed representation
-isPointerUntagMask _ = False
+-- | Check if operand is a pointer-untagging mask.
+isPointerUntagMask :: RuntimeConfig -> Operand -> Bool
+isPointerUntagMask rt (OpImm imm) =
+  imm `elem` rtUntagMasks rt
+isPointerUntagMask _ _ = False
 
 -- | Get taint of address base register.
 addrBaseTaint :: AddrMode -> TaintState -> Taint
@@ -991,17 +1042,19 @@ provJoin2 :: Provenance -> Provenance -> Provenance
 provJoin2 = joinProvenance
 
 -- | Join three provenances.
-provJoin3 :: Provenance -> Provenance -> Provenance -> Provenance
+provJoin3 :: Provenance -> Provenance -> Provenance
+          -> Provenance
 provJoin3 a b c = joinProvenance a (joinProvenance b c)
 
 -- | Invalidate caller-saved registers after a call.
--- Per AArch64 ABI, x0-x17 are caller-saved.
--- Clears taint, provenance, and kind.
 invalidateCallerSaved :: TaintState -> TaintState
 invalidateCallerSaved st = st
-  { tsRegs = foldr (\r -> Map.insert r Unknown) (tsRegs st) callerSaved
-  , tsProv = foldr (\r -> Map.insert r ProvUnknown) (tsProv st) callerSaved
-  , tsKind = foldr (\r -> Map.insert r KindUnknown) (tsKind st) callerSaved
+  { tsRegs = foldr (\r -> Map.insert r Unknown)
+               (tsRegs st) callerSaved
+  , tsProv = foldr (\r -> Map.insert r ProvUnknown)
+               (tsProv st) callerSaved
+  , tsKind = foldr (\r -> Map.insert r KindUnknown)
+               (tsKind st) callerSaved
   }
   where
     callerSaved =
@@ -1011,96 +1064,112 @@ invalidateCallerSaved st = st
       ]
 
 -- | Join two taint states (element-wise join).
--- For registers in both, take the join. For registers in only one, keep.
--- Stack slots (SP and STG), provenance, kinds, and heap bucket are also joined.
 joinTaintState :: TaintState -> TaintState -> TaintState
 joinTaintState a b = TaintState
-  { tsRegs            = Map.unionWith joinTaint (tsRegs a) (tsRegs b)
-  , tsStack           = IM.unionWith joinTaint (tsStack a) (tsStack b)
-  , tsProv            = Map.unionWith joinProvenance (tsProv a) (tsProv b)
-  , tsStackProv       = IM.unionWith joinProvenance (tsStackProv a) (tsStackProv b)
-  , tsKind            = Map.unionWith joinKind (tsKind a) (tsKind b)
-  , tsStackKind       = IM.unionWith joinKind (tsStackKind a) (tsStackKind b)
-  , tsStgStack        = IM.unionWith joinTaint (tsStgStack a) (tsStgStack b)
-  , tsStgStackProv    = IM.unionWith joinProvenance (tsStgStackProv a)
-                          (tsStgStackProv b)
-  , tsStgStackKind    = IM.unionWith joinKind (tsStgStackKind a) (tsStgStackKind b)
-  , tsHeapTaint       = joinTaint (tsHeapTaint a) (tsHeapTaint b)
-  , tsHeapProv        = joinProvenance (tsHeapProv a) (tsHeapProv b)
-  , tsHeapKind        = joinKind (tsHeapKind a) (tsHeapKind b)
-  , tsHeapSlots       = Map.unionWith joinSlot (tsHeapSlots a) (tsHeapSlots b)
+  { tsRegs = Map.unionWith joinTaint
+      (tsRegs a) (tsRegs b)
+  , tsStack = IM.unionWith joinTaint
+      (tsStack a) (tsStack b)
+  , tsProv = Map.unionWith joinProvenance
+      (tsProv a) (tsProv b)
+  , tsStackProv = IM.unionWith joinProvenance
+      (tsStackProv a) (tsStackProv b)
+  , tsKind = Map.unionWith joinKind
+      (tsKind a) (tsKind b)
+  , tsStackKind = IM.unionWith joinKind
+      (tsStackKind a) (tsStackKind b)
+  , tsStgStack = IM.unionWith joinTaint
+      (tsStgStack a) (tsStgStack b)
+  , tsStgStackProv = IM.unionWith joinProvenance
+      (tsStgStackProv a) (tsStgStackProv b)
+  , tsStgStackKind = IM.unionWith joinKind
+      (tsStgStackKind a) (tsStgStackKind b)
+  , tsHeapTaint = joinTaint
+      (tsHeapTaint a) (tsHeapTaint b)
+  , tsHeapProv = joinProvenance
+      (tsHeapProv a) (tsHeapProv b)
+  , tsHeapKind = joinKind
+      (tsHeapKind a) (tsHeapKind b)
+  , tsHeapSlots = Map.unionWith joinSlot
+      (tsHeapSlots a) (tsHeapSlots b)
   , tsAssumeStgPublic =
       let l = tsAssumeStgPublic a
           r = tsAssumeStgPublic b
       in  if l == r then l
-          else error "joinTaintState: mismatched tsAssumeStgPublic flags"
+          else error
+            "joinTaintState: mismatched tsAssumeStgPublic"
   }
   where
     joinSlot (t1, p1, k1) (t2, p2, k2) =
-      (joinTaint t1 t2, joinProvenance p1 p2, joinKind k1 k2)
+      (joinTaint t1 t2, joinProvenance p1 p2,
+       joinKind k1 k2)
 
 -- | Run forward dataflow analysis over a CFG.
--- Returns the IN taint state for each block (indexed by block number).
-runDataflow :: CFG -> IntMap TaintState
-runDataflow cfg
+runDataflow :: RuntimeConfig -> CFG -> IntMap TaintState
+runDataflow rt cfg
   | nBlocks == 0 = IM.empty
   | otherwise = go initWorklist initIn initOut
   where
     nBlocks = cfgBlockCount cfg
+    baseState = initTaintState rt
+    emptyState = emptyTaintStateWith
+      (tsAssumeStgPublic baseState)
 
-    -- Initial states: all blocks start with public roots (GHC invariant)
-    initIn = IM.fromList [(i, initTaintState) | i <- [0..nBlocks-1]]
+    initIn = IM.fromList
+      [(i, baseState) | i <- [0..nBlocks-1]]
     initOut = IM.empty
     initWorklist = IS.fromList [0..nBlocks-1]
 
-    go :: IntSet -> IntMap TaintState -> IntMap TaintState -> IntMap TaintState
+    go :: IntSet -> IntMap TaintState
+       -> IntMap TaintState -> IntMap TaintState
     go worklist inStates outStates
       | IS.null worklist = inStates
       | otherwise =
           let (idx, worklist') = IS.deleteFindMin worklist
               bb = indexBlock cfg idx
-              inState = IM.findWithDefault initTaintState idx inStates
-              outState = analyzeBlock (bbLines bb) inState
+              inState = IM.findWithDefault baseState
+                          idx inStates
+              outState = analyzeBlock rt (bbLines bb)
+                           inState
               oldOut = IM.lookup idx outStates
               changed = oldOut /= Just outState
-              outStates' = IM.insert idx outState outStates
+              outStates' = IM.insert idx outState
+                             outStates
               succs = blockSuccessors cfg idx
               (worklist'', inStates') = if changed
-                then propagateToSuccs succs outState worklist' inStates
+                then propagateToSuccs succs outState
+                       worklist' inStates
                 else (worklist', inStates)
           in  go worklist'' inStates' outStates'
 
-    propagateToSuccs :: [Int] -> TaintState -> IntSet -> IntMap TaintState
-                     -> (IntSet, IntMap TaintState)
     propagateToSuccs [] _ wl ins = (wl, ins)
     propagateToSuccs (s:ss) out wl ins =
-      let oldIn = IM.findWithDefault emptyTaintState s ins
+      let oldIn = IM.findWithDefault emptyState s ins
           newIn = joinTaintState oldIn out
           changed = oldIn /= newIn
           ins' = IM.insert s newIn ins
           wl' = if changed then IS.insert s wl else wl
       in  propagateToSuccs ss out wl' ins'
 
--- ---------------------------------------------------------------------
+-- -------------------------------------------------------------
 -- Function summaries for inter-procedural analysis
 
--- | Function summary: taint state of caller-saved registers at return.
--- This captures what a function leaves in registers when it returns.
-newtype FuncSummary = FuncSummary { summaryState :: TaintState }
+-- | Function summary: taint state at return.
+newtype FuncSummary = FuncSummary
+  { summaryState :: TaintState }
   deriving (Eq, Show)
 
--- | Initial conservative summary: all caller-saved are Unknown.
-initSummary :: FuncSummary
-initSummary = initSummaryWith True
-
--- | Initial summary with configurable STG assumption.
+-- | Initial summary with configurable secondary stack assumption.
 initSummaryWith :: Bool -> FuncSummary
 initSummaryWith assumeStgPublic = FuncSummary $ TaintState
-  { tsRegs            = Map.fromList [ (r, Unknown) | r <- callerSavedRegs ]
+  { tsRegs = Map.fromList
+      [(r, Unknown) | r <- callerSavedRegs]
   , tsStack           = IM.empty
-  , tsProv            = Map.fromList [ (r, ProvUnknown) | r <- callerSavedRegs ]
+  , tsProv = Map.fromList
+      [(r, ProvUnknown) | r <- callerSavedRegs]
   , tsStackProv       = IM.empty
-  , tsKind            = Map.fromList [ (r, KindUnknown) | r <- callerSavedRegs ]
+  , tsKind = Map.fromList
+      [(r, KindUnknown) | r <- callerSavedRegs]
   , tsStackKind       = IM.empty
   , tsStgStack        = IM.empty
   , tsStgStackProv    = IM.empty
@@ -1112,6 +1181,14 @@ initSummaryWith assumeStgPublic = FuncSummary $ TaintState
   , tsAssumeStgPublic = assumeStgPublic
   }
 
+-- | Initial conservative summary.
+initSummary :: RuntimeConfig -> FuncSummary
+initSummary rt = initSummaryWith assumeStg
+  where
+    assumeStg = case rtSecondaryStack rt of
+      Nothing -> False
+      Just ss -> ssAssumePublic ss
+
 -- | Caller-saved registers per AArch64 ABI.
 callerSavedRegs :: [Reg]
 callerSavedRegs =
@@ -1120,13 +1197,12 @@ callerSavedRegs =
   , X16, X17
   ]
 
--- | Join two summaries (element-wise join of taint states).
+-- | Join two summaries.
 joinSummary :: FuncSummary -> FuncSummary -> FuncSummary
 joinSummary (FuncSummary a) (FuncSummary b) =
   FuncSummary (joinTaintState a b)
 
 -- | Apply a function summary at a call site.
--- Replaces caller-saved register taints, provenance, and kinds with summary.
 applySummary :: FuncSummary -> TaintState -> TaintState
 applySummary (FuncSummary summ) st = st
   { tsRegs = foldr applyReg (tsRegs st) callerSavedRegs
@@ -1137,28 +1213,37 @@ applySummary (FuncSummary summ) st = st
     summRegs = tsRegs summ
     summProv = tsProv summ
     summKind = tsKind summ
-    applyReg r s = Map.insert r (Map.findWithDefault Unknown r summRegs) s
-    applyProv r s = Map.insert r (Map.findWithDefault ProvUnknown r summProv) s
-    applyKind r s = Map.insert r (Map.findWithDefault KindUnknown r summKind) s
+    applyReg r s =
+      Map.insert r
+        (Map.findWithDefault Unknown r summRegs) s
+    applyProv r s =
+      Map.insert r
+        (Map.findWithDefault ProvUnknown r summProv) s
+    applyKind r s =
+      Map.insert r
+        (Map.findWithDefault KindUnknown r summKind) s
 
--- | Run dataflow analysis for a single function (subset of blocks).
--- Returns the OUT state at return points (joined).
-runFunctionDataflow :: CFG -> [Int] -> Map Text FuncSummary -> TaintState
-runFunctionDataflow cfg blockIndices summaries =
-  let -- Run dataflow on just these blocks
-      inStates = runFunctionBlocks cfg blockIndices summaries
-      -- Collect OUT states at return instructions
-      returnOuts = [ analyzeBlockWithSummaries bb inState summaries
-                   | i <- blockIndices
-                   , let bb = indexBlock cfg i
-                         inState = IM.findWithDefault initTaintState i inStates
-                   , endsWithRet bb
-                   ]
+-- | Run dataflow for a single function.
+runFunctionDataflow :: RuntimeConfig -> CFG -> [Int]
+                    -> Map Text FuncSummary -> TaintState
+runFunctionDataflow rt cfg blockIndices summaries =
+  let inStates = runFunctionBlocks rt cfg blockIndices
+                   summaries
+      baseState = initTaintState rt
+      returnOuts =
+        [ analyzeBlockWithSummaries rt bb inState
+            summaries
+        | i <- blockIndices
+        , let bb = indexBlock cfg i
+              inState = IM.findWithDefault baseState i
+                          inStates
+        , endsWithRet bb
+        ]
   in  case returnOuts of
-        []     -> initTaintState  -- No return found, use init
+        []     -> baseState
         (o:os) -> foldl' joinTaintState o os
 
--- | Check if block ends with a return instruction.
+-- | Check if block ends with a return.
 endsWithRet :: BasicBlock -> Bool
 endsWithRet bb = case bbLines bb of
   [] -> False
@@ -1167,14 +1252,19 @@ endsWithRet bb = case bbLines bb of
     _            -> False
 
 -- | Run dataflow on a subset of blocks (one function).
-runFunctionBlocks :: CFG -> [Int] -> Map Text FuncSummary
+runFunctionBlocks :: RuntimeConfig -> CFG -> [Int]
+                  -> Map Text FuncSummary
                   -> IntMap TaintState
-runFunctionBlocks _ [] _ = IM.empty
-runFunctionBlocks cfg (entryIdx:rest) summaries = go initWorklist initIn IM.empty
+runFunctionBlocks _ _ [] _ = IM.empty
+runFunctionBlocks rt cfg (entryIdx:rest) summaries =
+  go initWorklist initIn IM.empty
   where
     blockSet = IS.fromList (entryIdx:rest)
+    baseState = initTaintState rt
+    emptyState = emptyTaintStateWith
+      (tsAssumeStgPublic baseState)
 
-    initIn = IM.singleton entryIdx initTaintState
+    initIn = IM.singleton entryIdx baseState
     initWorklist = IS.singleton entryIdx
 
     go wl inStates outStates
@@ -1182,13 +1272,16 @@ runFunctionBlocks cfg (entryIdx:rest) summaries = go initWorklist initIn IM.empt
       | otherwise =
           let (idx, wl') = IS.deleteFindMin wl
               bb = indexBlock cfg idx
-              inState = IM.findWithDefault initTaintState idx inStates
-              outState = analyzeBlockWithSummaries bb inState summaries
+              inState = IM.findWithDefault baseState
+                          idx inStates
+              outState = analyzeBlockWithSummaries rt bb
+                           inState summaries
               oldOut = IM.lookup idx outStates
               changed = oldOut /= Just outState
-              outStates' = IM.insert idx outState outStates
-              -- Only propagate to successors within this function
-              succs = filter (`IS.member` blockSet) (blockSuccessors cfg idx)
+              outStates' = IM.insert idx outState
+                             outStates
+              succs = filter (`IS.member` blockSet)
+                        (blockSuccessors cfg idx)
               (wl'', inStates') = if changed
                 then propagate succs outState wl' inStates
                 else (wl', inStates)
@@ -1196,92 +1289,96 @@ runFunctionBlocks cfg (entryIdx:rest) summaries = go initWorklist initIn IM.empt
 
     propagate [] _ wl ins = (wl, ins)
     propagate (s:ss) out wl ins =
-      let oldIn = IM.findWithDefault emptyTaintState s ins
+      let oldIn = IM.findWithDefault emptyState s ins
           newIn = joinTaintState oldIn out
           ins' = IM.insert s newIn ins
-          wl' = if oldIn /= newIn then IS.insert s wl else wl
+          wl' = if oldIn /= newIn
+                then IS.insert s wl else wl
       in  propagate ss out wl' ins'
 
--- | Analyze a block, applying call summaries at bl instructions.
-analyzeBlockWithSummaries :: BasicBlock -> TaintState -> Map Text FuncSummary
+-- | Analyze a block with call summaries.
+analyzeBlockWithSummaries :: RuntimeConfig -> BasicBlock
                           -> TaintState
-analyzeBlockWithSummaries bb st0 summaries = foldl' go st0 (bbLines bb)
+                          -> Map Text FuncSummary
+                          -> TaintState
+analyzeBlockWithSummaries rt bb st0 summaries =
+  foldl' go st0 (bbLines bb)
   where
     go st l = case lineInstr l of
       Nothing -> st
-      Just instr -> transferWithSummary instr st summaries
+      Just instr ->
+        transferWithSummary rt instr st summaries
 
--- | Transfer with summary application for calls and tail calls.
--- For in-file tail calls, state flows via CFG edges - no summary application.
--- For external calls/jumps, we preserve callee-saved registers per ABI.
-transferWithSummary :: Instr -> TaintState -> Map Text FuncSummary -> TaintState
-transferWithSummary instr st summaries = case instr of
+-- | Transfer with summary application for calls.
+transferWithSummary :: RuntimeConfig -> Instr -> TaintState
+                    -> Map Text FuncSummary -> TaintState
+transferWithSummary rt instr st summaries = case instr of
   Bl target ->
     case Map.lookup target summaries of
       Just summ -> applySummary summ st
       Nothing   -> invalidateCallerSaved st
   Blr _ -> invalidateCallerSaved st
-  -- Tail calls: b to function label
   B target
-    | isFunctionLabel target ->
+    | isFunctionLabel rt target ->
         case Map.lookup target summaries of
-          Just _  -> st  -- In-file: CFG edge propagates state
-          Nothing -> invalidateCallerSaved st  -- External: ABI preserves X19-X28
-  -- Indirect jumps (STG closure evaluation): ABI preserves callee-saved
+          Just _  -> st  -- In-file: CFG edge propagates
+          Nothing -> invalidateCallerSaved st
   Br _ -> invalidateCallerSaved st
-  _ -> transfer instr st
+  _ -> transfer rt instr st
 
 -- | Run inter-procedural fixpoint analysis.
--- Returns summaries for all functions.
--- Precomputes caches for function blocks and callers.
-runInterProc :: CFG -> Map Text FuncSummary
-runInterProc cfg = go initSummaries (Set.fromList funcs)
+runInterProc :: RuntimeConfig -> CFG
+             -> Map Text FuncSummary
+runInterProc rt cfg = go initSummaries (Set.fromList funcs)
   where
     funcs = functionLabels cfg
-    initSummaries = Map.fromList [(f, initSummary) | f <- funcs]
+    baseSummary = initSummary rt
+    initSummaries = Map.fromList
+      [(f, baseSummary) | f <- funcs]
 
-    -- Precompute caches once
     funcBlocksCache = buildFunctionBlocksMap cfg
-    callerMapCache = buildCallerMap cfg funcBlocksCache
+    callerMapCache = buildCallerMap rt cfg funcBlocksCache
 
-    lookupBlocks f = Map.findWithDefault [] f funcBlocksCache
-    lookupCallers f = Map.findWithDefault [] f callerMapCache
+    lookupBlocks f =
+      Map.findWithDefault [] f funcBlocksCache
+    lookupCallers f =
+      Map.findWithDefault [] f callerMapCache
 
     go summaries worklist
       | Set.null worklist = summaries
       | otherwise =
-          let (func, worklist') = Set.deleteFindMin worklist
+          let (func, worklist') =
+                Set.deleteFindMin worklist
               blockIdxs = lookupBlocks func
-              outState = runFunctionDataflow cfg blockIdxs summaries
+              outState = runFunctionDataflow rt cfg
+                           blockIdxs summaries
               newSumm = FuncSummary outState
-              oldSumm = Map.findWithDefault initSummary func summaries
+              oldSumm = Map.findWithDefault baseSummary
+                          func summaries
               changed = newSumm /= oldSumm
-              summaries' = Map.insert func newSumm summaries
-              -- If changed, re-analyze callers
+              summaries' = Map.insert func newSumm
+                             summaries
               callers = lookupCallers func
               worklist'' = if changed
-                           then foldr Set.insert worklist' callers
-                           else worklist'
+                then foldr Set.insert worklist' callers
+                else worklist'
           in  go summaries' worklist''
 
--- ---------------------------------------------------------------------
+-- -------------------------------------------------------------
 -- Config-aware dataflow analysis
 
 -- | Run forward dataflow with taint config.
--- Entry states are seeded according to function-specific policies.
--- Uses tcAssumeStgPublic from config for STG stack assumption.
-runDataflowWithConfig :: TaintConfig -> CFG -> IntMap TaintState
-runDataflowWithConfig tcfg cfg
+runDataflowWithConfig :: RuntimeConfig -> TaintConfig
+                      -> CFG -> IntMap TaintState
+runDataflowWithConfig rt tcfg cfg
   | nBlocks == 0 = IM.empty
   | otherwise = go initWorklist initIn IM.empty
   where
     nBlocks = cfgBlockCount cfg
     assumeStg = tcAssumeStgPublic tcfg
-    baseState = initTaintStateWith assumeStg
+    baseState = initTaintStateWith rt assumeStg
     emptyState = emptyTaintStateWith assumeStg
 
-    -- Build a map from block index to entry taint state
-    -- Entry blocks of functions get their policy applied
     initIn = IM.fromList
       [ (i, entryState i (indexBlock cfg i))
       | i <- [0..nBlocks-1]
@@ -1291,12 +1388,12 @@ runDataflowWithConfig tcfg cfg
       case bbLabel bb of
         Nothing -> baseState
         Just lbl ->
-          -- Check if this block is a function entry
           case functionBlocks cfg lbl of
             (entry:_) | entry == idx ->
               case Map.lookup lbl (tcPolicies tcfg) of
                 Nothing -> baseState
-                Just policy -> seedArgs policy baseState
+                Just policy ->
+                  seedArgs rt policy baseState
             _ -> baseState
 
     initWorklist = IS.fromList [0..nBlocks-1]
@@ -1306,14 +1403,18 @@ runDataflowWithConfig tcfg cfg
       | otherwise =
           let (idx, worklist') = IS.deleteFindMin worklist
               bb = indexBlock cfg idx
-              inState = IM.findWithDefault baseState idx inStates
-              outState = analyzeBlock (bbLines bb) inState
+              inState = IM.findWithDefault baseState
+                          idx inStates
+              outState = analyzeBlock rt (bbLines bb)
+                           inState
               oldOut = IM.lookup idx outStates
               changed = oldOut /= Just outState
-              outStates' = IM.insert idx outState outStates
+              outStates' = IM.insert idx outState
+                             outStates
               succs = blockSuccessors cfg idx
               (worklist'', inStates') = if changed
-                then propagate succs outState worklist' inStates
+                then propagate succs outState
+                       worklist' inStates
                 else (worklist', inStates)
           in  go worklist'' inStates' outStates'
 
@@ -1322,26 +1423,23 @@ runDataflowWithConfig tcfg cfg
       let oldIn = IM.findWithDefault emptyState s ins
           newIn = joinTaintState oldIn out
           ins' = IM.insert s newIn ins
-          wl' = if oldIn /= newIn then IS.insert s wl else wl
+          wl' = if oldIn /= newIn
+                then IS.insert s wl else wl
       in  propagate ss out wl' ins'
 
--- | Run forward dataflow with taint config and function summaries.
--- Combines config-based entry seeding with summary application at calls.
--- This enables whole-file dataflow that respects both taint configs and
--- inter-procedural summaries (including tail call propagation).
-runDataflowWithConfigAndSummaries :: TaintConfig -> Map Text FuncSummary
-                                  -> CFG -> IntMap TaintState
-runDataflowWithConfigAndSummaries tcfg summaries cfg
+-- | Run forward dataflow with taint config and summaries.
+runDataflowWithConfigAndSummaries
+  :: RuntimeConfig -> TaintConfig
+  -> Map Text FuncSummary -> CFG -> IntMap TaintState
+runDataflowWithConfigAndSummaries rt tcfg summaries cfg
   | nBlocks == 0 = IM.empty
   | otherwise = go initWorklist initIn IM.empty
   where
     nBlocks = cfgBlockCount cfg
     assumeStg = tcAssumeStgPublic tcfg
-    baseState = initTaintStateWith assumeStg
+    baseState = initTaintStateWith rt assumeStg
     emptyState = emptyTaintStateWith assumeStg
 
-    -- Build a map from block index to entry taint state
-    -- Entry blocks of functions get their policy applied
     initIn = IM.fromList
       [ (i, entryState i (indexBlock cfg i))
       | i <- [0..nBlocks-1]
@@ -1351,12 +1449,12 @@ runDataflowWithConfigAndSummaries tcfg summaries cfg
       case bbLabel bb of
         Nothing -> baseState
         Just lbl ->
-          -- Check if this block is a function entry
           case functionBlocks cfg lbl of
             (entry:_) | entry == idx ->
               case Map.lookup lbl (tcPolicies tcfg) of
                 Nothing -> baseState
-                Just policy -> seedArgs policy baseState
+                Just policy ->
+                  seedArgs rt policy baseState
             _ -> baseState
 
     initWorklist = IS.fromList [0..nBlocks-1]
@@ -1366,15 +1464,18 @@ runDataflowWithConfigAndSummaries tcfg summaries cfg
       | otherwise =
           let (idx, worklist') = IS.deleteFindMin worklist
               bb = indexBlock cfg idx
-              inState = IM.findWithDefault baseState idx inStates
-              -- Use analyzeBlockWithSummaries to apply summaries at calls
-              outState = analyzeBlockWithSummaries bb inState summaries
+              inState = IM.findWithDefault baseState
+                          idx inStates
+              outState = analyzeBlockWithSummaries rt bb
+                           inState summaries
               oldOut = IM.lookup idx outStates
               changed = oldOut /= Just outState
-              outStates' = IM.insert idx outState outStates
+              outStates' = IM.insert idx outState
+                             outStates
               succs = blockSuccessors cfg idx
               (worklist'', inStates') = if changed
-                then propagateS succs outState worklist' inStates
+                then propagateS succs outState
+                       worklist' inStates
                 else (worklist', inStates)
           in  go worklist'' inStates' outStates'
 
@@ -1383,61 +1484,73 @@ runDataflowWithConfigAndSummaries tcfg summaries cfg
       let oldIn = IM.findWithDefault emptyState s ins
           newIn = joinTaintState oldIn out
           ins' = IM.insert s newIn ins
-          wl' = if oldIn /= newIn then IS.insert s wl else wl
+          wl' = if oldIn /= newIn
+                then IS.insert s wl else wl
       in  propagateS ss out wl' ins'
 
 -- | Run inter-procedural analysis with taint config.
--- Precomputes caches for function blocks and callers.
--- Uses tcAssumeStgPublic from config for STG stack assumption.
-runInterProcWithConfig :: TaintConfig -> CFG -> Map Text FuncSummary
-runInterProcWithConfig tcfg cfg = go initSummaries (Set.fromList funcs)
+runInterProcWithConfig :: RuntimeConfig -> TaintConfig
+                       -> CFG -> Map Text FuncSummary
+runInterProcWithConfig rt tcfg cfg =
+  go initSummaries (Set.fromList funcs)
   where
     funcs = functionLabels cfg
     assumeStg = tcAssumeStgPublic tcfg
     baseSummary = initSummaryWith assumeStg
-    initSummaries = Map.fromList [(f, baseSummary) | f <- funcs]
+    initSummaries = Map.fromList
+      [(f, baseSummary) | f <- funcs]
 
-    -- Precompute caches once
     funcBlocksCache = buildFunctionBlocksMap cfg
-    callerMapCache = buildCallerMap cfg funcBlocksCache
+    callerMapCache =
+      buildCallerMap rt cfg funcBlocksCache
 
-    lookupBlocks f = Map.findWithDefault [] f funcBlocksCache
-    lookupCallers f = Map.findWithDefault [] f callerMapCache
+    lookupBlocks f =
+      Map.findWithDefault [] f funcBlocksCache
+    lookupCallers f =
+      Map.findWithDefault [] f callerMapCache
 
     go summaries worklist
       | Set.null worklist = summaries
       | otherwise =
-          let (func, worklist') = Set.deleteFindMin worklist
+          let (func, worklist') =
+                Set.deleteFindMin worklist
               blockIdxs = lookupBlocks func
-              outState = runFunctionDataflowWithConfig tcfg cfg func
-                           blockIdxs summaries
+              outState =
+                runFunctionDataflowWithConfig rt tcfg cfg
+                  func blockIdxs summaries
               newSumm = FuncSummary outState
-              oldSumm = Map.findWithDefault baseSummary func summaries
+              oldSumm = Map.findWithDefault baseSummary
+                          func summaries
               changed = newSumm /= oldSumm
-              summaries' = Map.insert func newSumm summaries
+              summaries' = Map.insert func newSumm
+                             summaries
               callers = lookupCallers func
               worklist'' = if changed
-                           then foldr Set.insert worklist' callers
-                           else worklist'
+                then foldr Set.insert worklist' callers
+                else worklist'
           in  go summaries' worklist''
 
 -- | Run function dataflow with config-based entry seeding.
--- Uses tcAssumeStgPublic from config for STG stack assumption.
-runFunctionDataflowWithConfig :: TaintConfig -> CFG -> Text -> [Int]
-                              -> Map Text FuncSummary -> TaintState
-runFunctionDataflowWithConfig tcfg cfg funcName blockIndices summaries =
+runFunctionDataflowWithConfig
+  :: RuntimeConfig -> TaintConfig -> CFG -> Text -> [Int]
+  -> Map Text FuncSummary -> TaintState
+runFunctionDataflowWithConfig rt tcfg cfg funcName
+  blockIndices summaries =
   let assumeStg = tcAssumeStgPublic tcfg
-      -- Seed entry state with function policy
-      baseEntry = initTaintStateWith assumeStg
-      entryState = case Map.lookup funcName (tcPolicies tcfg) of
-        Nothing -> baseEntry
-        Just policy -> seedArgs policy baseEntry
-      inStates = runFunctionBlocksWithEntry cfg blockIndices summaries entryState
+      baseEntry = initTaintStateWith rt assumeStg
+      entryState =
+        case Map.lookup funcName (tcPolicies tcfg) of
+          Nothing -> baseEntry
+          Just policy -> seedArgs rt policy baseEntry
+      inStates = runFunctionBlocksWithEntry rt cfg
+                   blockIndices summaries entryState
       returnOuts =
-        [ analyzeBlockWithSummaries bb inState summaries
+        [ analyzeBlockWithSummaries rt bb inState
+            summaries
         | i <- blockIndices
         , let bb = indexBlock cfg i
-              inState = IM.findWithDefault entryState i inStates
+              inState = IM.findWithDefault entryState i
+                          inStates
         , endsWithRet bb
         ]
   in  case returnOuts of
@@ -1445,15 +1558,18 @@ runFunctionDataflowWithConfig tcfg cfg funcName blockIndices summaries =
         (o:os) -> foldl' joinTaintState o os
 
 -- | Run function blocks with a custom entry state.
--- Inherits STG assumption from entryState.
-runFunctionBlocksWithEntry :: CFG -> [Int] -> Map Text FuncSummary
-                           -> TaintState -> IntMap TaintState
-runFunctionBlocksWithEntry _ [] _ _ = IM.empty
-runFunctionBlocksWithEntry cfg (entryIdx:rest) summaries entryState =
+runFunctionBlocksWithEntry :: RuntimeConfig -> CFG -> [Int]
+                           -> Map Text FuncSummary
+                           -> TaintState
+                           -> IntMap TaintState
+runFunctionBlocksWithEntry _ _ [] _ _ = IM.empty
+runFunctionBlocksWithEntry rt cfg (entryIdx:rest)
+  summaries entryState =
   go initWorklist initIn IM.empty
   where
     blockSet = IS.fromList (entryIdx:rest)
-    emptyState = emptyTaintStateWith (tsAssumeStgPublic entryState)
+    emptyState = emptyTaintStateWith
+      (tsAssumeStgPublic entryState)
 
     initIn = IM.singleton entryIdx entryState
     initWorklist = IS.singleton entryIdx
@@ -1463,12 +1579,16 @@ runFunctionBlocksWithEntry cfg (entryIdx:rest) summaries entryState =
       | otherwise =
           let (idx, wl') = IS.deleteFindMin wl
               bb = indexBlock cfg idx
-              inState = IM.findWithDefault entryState idx inStates
-              outState = analyzeBlockWithSummaries bb inState summaries
+              inState = IM.findWithDefault entryState
+                          idx inStates
+              outState = analyzeBlockWithSummaries rt bb
+                           inState summaries
               oldOut = IM.lookup idx outStates
               changed = oldOut /= Just outState
-              outStates' = IM.insert idx outState outStates
-              succs = filter (`IS.member` blockSet) (blockSuccessors cfg idx)
+              outStates' = IM.insert idx outState
+                             outStates
+              succs = filter (`IS.member` blockSet)
+                        (blockSuccessors cfg idx)
               (wl'', inStates') = if changed
                 then propagate succs outState wl' inStates
                 else (wl', inStates)
@@ -1479,5 +1599,6 @@ runFunctionBlocksWithEntry cfg (entryIdx:rest) summaries entryState =
       let oldIn = IM.findWithDefault emptyState s ins
           newIn = joinTaintState oldIn out
           ins' = IM.insert s newIn ins
-          wl' = if oldIn /= newIn then IS.insert s wl else wl
+          wl' = if oldIn /= newIn
+                then IS.insert s wl else wl
       in  propagate ss out wl' ins'

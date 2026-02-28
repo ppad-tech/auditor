@@ -31,9 +31,9 @@ module Audit.AArch64.CFG (
   , buildCallerMap
   ) where
 
+import Audit.AArch64.Runtime (RuntimeConfig(..))
 import Audit.AArch64.Types
 import Control.DeepSeq (NFData)
-import Data.List (foldl')
 import Data.Map.Strict (Map)
 import Data.Maybe (listToMaybe)
 import qualified Data.Map.Strict as Map
@@ -86,8 +86,8 @@ blockFunction cfg idx =
                      , idx `elem` idxs ]
 
 -- | Build a CFG from parsed assembly lines.
-buildCFG :: [Line] -> CFG
-buildCFG lns = cfg
+buildCFG :: RuntimeConfig -> [Line] -> CFG
+buildCFG rt lns = cfg
   where
     -- Split into basic blocks at labels and control flow instructions
     rawBlocks = buildBlocks lns
@@ -117,7 +117,7 @@ buildCFG lns = cfg
     blocks = A.arrayFromList annotatedBlocks
 
     -- Build function blocks map in a single pass
-    funcBlocksMap = buildFuncBlocksOnce annotatedBlocks
+    funcBlocksMap = buildFuncBlocksOnce rt annotatedBlocks
 
     cfg = CFG
       { cfgBlocks     = blocks
@@ -136,15 +136,17 @@ hasFallthroughInstr (Just instr) = case instr of
   _    -> True   -- Conditional branches, calls fall through
 
 -- | Build function blocks map in a single pass over blocks.
-buildFuncBlocksOnce :: [BasicBlock] -> Map Text [Int]
-buildFuncBlocksOnce bbs = finalize $ foldl' step (Nothing, Map.empty) indexed
+buildFuncBlocksOnce :: RuntimeConfig -> [BasicBlock]
+                    -> Map Text [Int]
+buildFuncBlocksOnce rt bbs =
+  finalize $ foldl' step (Nothing, Map.empty) indexed
   where
     nBlocks = length bbs
     indexed = zip [0..] bbs
 
     step (mCur, acc) (idx, bb) =
       case bbLabel bb of
-        Just lbl | isFunctionLabel lbl ->
+        Just lbl | isFunctionLabel rt lbl ->
           let acc' = closeCurrent idx mCur acc
           in  (Just (lbl, idx), acc')
         _ -> (mCur, acc)
@@ -236,27 +238,18 @@ blockSuccessors cfg idx
   | idx < 0 || idx >= cfgBlockCount cfg = []
   | otherwise = bbSuccIdxs (indexBlock cfg idx)
 
--- | Check if a label is an NCG-internal label (not a function entry).
--- These start with _L followed by a lowercase letter (e.g. _Lblock_info).
-isNCGInternal :: Text -> Bool
-isNCGInternal lbl = case T.unpack lbl of
-  '_':'L':c:_ -> c >= 'a' && c <= 'z'
-  _           -> False
-
 -- | Check if a label is a function entry (not a local label).
--- Function labels start with _ or don't have LBB/Lloh/Lc prefixes.
-isFunctionLabel :: Text -> Bool
-isFunctionLabel lbl
+-- LLVM local label checks are base; runtime-specific checks
+-- are delegated to 'rtIsLocalLabel'.
+isFunctionLabel :: RuntimeConfig -> Text -> Bool
+isFunctionLabel rt lbl
   | T.isPrefixOf "LBB" lbl  = False  -- LLVM basic block
   | T.isPrefixOf "Lloh" lbl = False  -- LLVM linker hint
   | T.isPrefixOf "LCPI" lbl = False  -- LLVM constant pool
   | T.isPrefixOf "ltmp" lbl = False  -- LLVM temporary
   | T.isPrefixOf "l_" lbl   = False  -- Local label
-  | T.isPrefixOf "Lc" lbl   = False  -- NCG local label (GHC)
-  | T.isPrefixOf "Ls" lbl   = False  -- NCG local label (GHC)
-  | T.isPrefixOf "Lu" lbl   = False  -- NCG local label (GHC)
-  | isNCGInternal lbl       = False  -- NCG internal label (GHC)
-  | otherwise               = True   -- Likely a function
+  | rtIsLocalLabel rt lbl    = False  -- Runtime-specific
+  | otherwise                = True   -- Likely a function
 
 -- | Get all function entry labels in the CFG.
 -- Returns keys from the cached function blocks map.
@@ -271,24 +264,25 @@ functionBlocks cfg funcLabel =
 
 -- | Extract call targets from a block's instructions.
 -- Includes both bl (call with link) and b to function labels (tail call).
-callTargets :: BasicBlock -> [Text]
-callTargets bb =
+callTargets :: RuntimeConfig -> BasicBlock -> [Text]
+callTargets rt bb =
   [ target | l <- bbLines bb
            , Just instr <- [lineInstr l]
            , target <- getCallTarget instr ]
   where
     getCallTarget (Bl target) = [target]
     getCallTarget (B target)
-      | isFunctionLabel target = [target]  -- Tail call
+      | isFunctionLabel rt target = [target]  -- Tail call
     getCallTarget _ = []
 
 -- | Build call graph: maps each function to its callees.
 -- Uses cached function blocks map for efficient lookup.
-buildCallGraph :: CFG -> Map Text [Text]
-buildCallGraph cfg = Map.fromList
+buildCallGraph :: RuntimeConfig -> CFG -> Map Text [Text]
+buildCallGraph rt cfg = Map.fromList
   [ (func, callees)
   | (func, indices) <- Map.toList (cfgFuncBlocks cfg)
-  , let callees = concatMap (callTargets . indexBlock cfg) indices
+  , let callees = concatMap
+          (callTargets rt . indexBlock cfg) indices
   ]
 
 -- | Build map of function labels to their block index ranges.
@@ -298,14 +292,17 @@ buildFunctionBlocksMap = cfgFuncBlocks
 
 -- | Build caller map: maps each function to its callers.
 -- Takes precomputed function blocks map to avoid rescanning.
-buildCallerMap :: CFG -> Map Text [Int] -> Map Text [Text]
-buildCallerMap cfg funcBlocksMap = Map.fromListWith (++)
-  [ (callee, [caller])
-  | (caller, callees) <- Map.toList callGraph
-  , callee <- callees
-  ]
+buildCallerMap :: RuntimeConfig -> CFG -> Map Text [Int]
+               -> Map Text [Text]
+buildCallerMap rt cfg funcBlocksMap =
+  Map.fromListWith (++)
+    [ (callee, [caller])
+    | (caller, callees) <- Map.toList callGraph
+    , callee <- callees
+    ]
   where
     callGraph = Map.fromList
-      [ (func, concatMap (callTargets . indexBlock cfg) idxs)
+      [ (func, concatMap
+          (callTargets rt . indexBlock cfg) idxs)
       | (func, idxs) <- Map.toList funcBlocksMap
       ]

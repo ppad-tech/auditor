@@ -11,8 +11,10 @@
 module Main where
 
 import Audit.AArch64.CFG (buildCFG)
-import Audit.AArch64.Check (checkCFG, checkCFGInterProc)
+import Audit.AArch64.Check
+  (checkCFG, checkCFGInterProc)
 import Audit.AArch64.Parser (parseAsm)
+import Audit.AArch64.Runtime.GHC (ghcRuntime)
 import Criterion.Main
 import qualified Data.ByteString as BS
 import Data.Text (Text)
@@ -27,27 +29,38 @@ main = do
   -- Pre-parse for CFG and analysis benchmarks
   smallLines <- case parseAsm smallSrc of
     Right lns -> pure lns
-    Left e -> error $ "Failed to parse CurveNCG.s: " ++ show e
+    Left e -> error $
+      "Failed to parse CurveNCG.s: " ++ show e
   largeLines <- case parseAsm largeSrc of
     Right lns -> pure lns
-    Left e -> error $ "Failed to parse secp256k1NCG.s: " ++ show e
-  let smallCFG = buildCFG smallLines
-      largeCFG = buildCFG largeLines
+    Left e -> error $
+      "Failed to parse secp256k1NCG.s: " ++ show e
+  let rt = ghcRuntime
+      smallCFG = buildCFG rt smallLines
+      largeCFG = buildCFG rt largeLines
 
   defaultMain
     [ bgroup "parse"
-        [ bench "small (CurveNCG)" $ nf parseAsm smallSrc
-        , bench "large (secp256k1NCG)" $ nf parseAsm largeSrc
+        [ bench "small (CurveNCG)" $
+            nf parseAsm smallSrc
+        , bench "large (secp256k1NCG)" $
+            nf parseAsm largeSrc
         ]
     , bgroup "cfg"
-        [ bench "small (CurveNCG)" $ nf buildCFG smallLines
-        , bench "large (secp256k1NCG)" $ nf buildCFG largeLines
+        [ bench "small (CurveNCG)" $
+            nf (buildCFG rt) smallLines
+        , bench "large (secp256k1NCG)" $
+            nf (buildCFG rt) largeLines
         ]
     , bgroup "taint"
-        [ bench "intra-small" $ nf (checkCFG "bench") smallCFG
-        , bench "intra-large" $ nf (checkCFG "bench") largeCFG
-        , bench "inter-small" $ nf (checkCFGInterProc "bench") smallCFG
-        , bench "inter-large" $ nf (checkCFGInterProc "bench") largeCFG
+        [ bench "intra-small" $
+            nf (checkCFG rt "bench") smallCFG
+        , bench "intra-large" $
+            nf (checkCFG rt "bench") largeCFG
+        , bench "inter-small" $
+            nf (checkCFGInterProc rt "bench") smallCFG
+        , bench "inter-large" $
+            nf (checkCFGInterProc rt "bench") largeCFG
         ]
     ]
 

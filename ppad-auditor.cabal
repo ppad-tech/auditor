@@ -29,6 +29,8 @@ library
       Audit.AArch64.Types
       Audit.AArch64.Parser
       Audit.AArch64.CFG
+      Audit.AArch64.Runtime
+      Audit.AArch64.Runtime.GHC
       Audit.AArch64.Taint
       Audit.AArch64.Check
       Audit.AArch64.NCT

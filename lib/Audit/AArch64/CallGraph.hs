@@ -22,9 +22,10 @@ module Audit.AArch64.CallGraph (
   ) where
 
 import Audit.AArch64.CFG (isFunctionLabel)
+import Audit.AArch64.Runtime (RuntimeConfig)
 import Audit.AArch64.Types (Instr(..), Line(..))
-import Data.Graph (Graph, Vertex, graphFromEdges, reachable, transposeG)
-import Data.List (foldl')
+import Data.Graph
+  (Graph, Vertex, graphFromEdges, reachable, transposeG)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Set (Set)
@@ -42,12 +43,14 @@ data CallGraph = CallGraph
 
 -- | Build a call graph from parsed assembly lines.
 --
--- Extracts function symbols and their call targets (bl instructions).
--- Does not resolve indirect calls (blr).
-buildCallGraph :: [Line] -> CallGraph
-buildCallGraph lns = CallGraph graph nodeFromV vertexFromK allSyms
+-- Extracts function symbols and their call targets
+-- (bl instructions). Does not resolve indirect calls (blr).
+buildCallGraph :: RuntimeConfig -> [Line] -> CallGraph
+buildCallGraph rt lns =
+  CallGraph graph nodeFromV vertexFromK allSyms
   where
-    (graph, nodeFromV, vertexFromK) = graphFromEdges edges
+    (graph, nodeFromV, vertexFromK) =
+      graphFromEdges edges
 
     -- Build map from symbol to its instructions.
     -- State: (current symbol, accumulated map)
@@ -55,15 +58,15 @@ buildCallGraph lns = CallGraph graph nodeFromV vertexFromK allSyms
     symInstrs = snd $ foldl' step ("<unknown>", Map.empty) lns
       where
         step (curSym, acc) ln =
-          let -- Update current symbol when we see a function label
-              sym = case lineLabel ln of
-                Just lbl | isFunctionLabel lbl -> lbl
+          let sym = case lineLabel ln of
+                Just lbl
+                  | isFunctionLabel rt lbl -> lbl
                 _ -> curSym
-              -- Ensure symbol exists in map (even with no instructions)
               acc' = Map.insertWith (++) sym [] acc
           in  case lineInstr ln of
                 Nothing -> (sym, acc')
-                Just i  -> (sym, Map.insertWith (++) sym [i] acc')
+                Just i  ->
+                  (sym, Map.insertWith (++) sym [i] acc')
 
     -- Extract call targets from instructions
     callTargets :: Text -> [Text]
@@ -77,9 +80,11 @@ buildCallGraph lns = CallGraph graph nodeFromV vertexFromK allSyms
 
     -- Build graph edges: (node data, key, [adjacent keys])
     edges :: [((), Text, [Text])]
-    edges = [((), sym, callTargets sym) | sym <- Set.toList allSyms]
+    edges =
+      [((), sym, callTargets sym) | sym <- Set.toList allSyms]
 
--- | Get all symbols reachable from a root symbol (including the root).
+-- | Get all symbols reachable from a root symbol
+-- (including the root).
 --
 -- Returns empty set if the root symbol doesn't exist.
 reachableSymbols :: Text -> CallGraph -> Set Text
@@ -89,16 +94,19 @@ reachableSymbols root cg = case cgVertexFromK cg root of
     [sym | v' <- reachable (cgGraph cg) v
          , let (_, sym, _) = cgNodeFromV cg v']
 
--- | Get all symbols that can reach a target symbol (including the target).
+-- | Get all symbols that can reach a target symbol
+-- (including the target).
 --
--- This is the reverse of 'reachableSymbols': finds all potential callers.
--- Returns empty set if the target symbol doesn't exist.
+-- This is the reverse of 'reachableSymbols': finds all
+-- potential callers. Returns empty set if the target
+-- symbol doesn't exist.
 reachingSymbols :: Text -> CallGraph -> Set Text
-reachingSymbols target cg = case cgVertexFromK cg target of
-  Nothing -> Set.empty
-  Just v  -> Set.fromList
-    [sym | v' <- reachable (transposeG (cgGraph cg)) v
-         , let (_, sym, _) = cgNodeFromV cg v']
+reachingSymbols target cg =
+  case cgVertexFromK cg target of
+    Nothing -> Set.empty
+    Just v  -> Set.fromList
+      [sym | v' <- reachable (transposeG (cgGraph cg)) v
+           , let (_, sym, _) = cgNodeFromV cg v']
 
 -- | Get all symbols in the call graph.
 allSymbols :: CallGraph -> Set Text

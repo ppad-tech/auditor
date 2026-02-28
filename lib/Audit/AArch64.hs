@@ -9,10 +9,10 @@
 --
 -- AArch64 constant-time memory access auditor.
 --
--- This module provides static analysis for AArch64 GHC+LLVM assembly
--- to verify that memory accesses use only public (non-secret-derived)
--- addresses. This helps ensure constant-time properties for
--- cryptographic code.
+-- This module provides static analysis for AArch64 assembly
+-- to verify that memory accesses use only public
+-- (non-secret-derived) addresses. This helps ensure
+-- constant-time properties for cryptographic code.
 --
 -- Example usage:
 --
@@ -22,14 +22,20 @@
 --
 -- main = do
 --   src <- TIO.readFile "foo.s"
---   case audit "foo.s" src of
+--   case audit ghcRuntime "foo.s" src of
 --     Left err -> putStrLn $ "Parse error: " ++ show err
 --     Right result -> print result
 -- @
 
 module Audit.AArch64 (
+    -- * Runtime configuration
+    RuntimeConfig(..)
+  , SecondaryStack(..)
+  , ghcRuntime
+  , genericRuntime
+
     -- * Main API
-    audit
+  , audit
   , auditInterProc
   , auditFile
   , auditFileInterProc
@@ -46,11 +52,12 @@ module Audit.AArch64 (
   , SymbolScanResult(..)
   , NctReason(..)
   , NctFinding(..)
-    -- ** GHC runtime classification
+    -- ** Runtime-aware filtering
   , LineMap
   , buildLineMap
+  , filterRuntimePatterns
+    -- ** GHC runtime classification (re-export)
   , isGhcRuntimeFinding
-  , filterGhcRuntime
     -- ** Call graph
   , CallGraph
   , buildCallGraph
@@ -86,16 +93,22 @@ import Audit.AArch64.CallGraph
   , reachingSymbols
   , symbolExists
   )
-import qualified Audit.AArch64.CallGraph as CG (buildCallGraph)
+import qualified Audit.AArch64.CallGraph as CG
+  (buildCallGraph)
 import Audit.AArch64.Check
 import Audit.AArch64.NCT
-  ( NctReason(..), NctFinding(..), scanNct
-  , LineMap, buildLineMap, isGhcRuntimeFinding, filterGhcRuntime
+  ( scanNct
+  , buildLineMap, filterRuntimePatterns
   )
 import Audit.AArch64.Parser
+import Audit.AArch64.Runtime
+  (RuntimeConfig(..), SecondaryStack(..))
+import Audit.AArch64.Runtime.GHC
+  (ghcRuntime, genericRuntime, isGhcRuntimeFinding)
 import Audit.AArch64.Types
   ( Reg, Violation(..), ViolationReason(..), regName
   , TaintConfig(..), ArgPolicy(..), emptyArgPolicy
+  , NctReason(..), NctFinding(..), LineMap
   )
 import Data.Aeson (eitherDecodeStrict')
 import qualified Data.ByteString as BS
@@ -106,40 +119,47 @@ import qualified Data.Text as T
 import Data.Text.Encoding (decodeUtf8')
 
 -- | Audit assembly source for memory access violations.
-audit :: Text -> Text -> Either ParseError AuditResult
-audit name src = do
+audit :: RuntimeConfig -> Text -> Text
+      -> Either ParseError AuditResult
+audit rt name src = do
   lns <- parseAsm src
-  let cfg = buildCFG lns
-  pure (checkCFG name cfg)
+  let cfg = buildCFG rt lns
+  pure (checkCFG rt name cfg)
 
 -- | Audit with inter-procedural analysis.
-auditInterProc :: Text -> Text -> Either ParseError AuditResult
-auditInterProc name src = do
+auditInterProc :: RuntimeConfig -> Text -> Text
+               -> Either ParseError AuditResult
+auditInterProc rt name src = do
   lns <- parseAsm src
-  let cfg = buildCFG lns
-  pure (checkCFGInterProc name cfg)
+  let cfg = buildCFG rt lns
+  pure (checkCFGInterProc rt name cfg)
 
 -- | Audit an assembly file.
-auditFile :: FilePath -> IO (Either Text AuditResult)
-auditFile = auditFileWith audit
+auditFile :: RuntimeConfig -> FilePath
+          -> IO (Either Text AuditResult)
+auditFile rt = auditFileWith (audit rt)
 
 -- | Audit an assembly file with inter-procedural analysis.
-auditFileInterProc :: FilePath -> IO (Either Text AuditResult)
-auditFileInterProc = auditFileWith auditInterProc
+auditFileInterProc :: RuntimeConfig -> FilePath
+                   -> IO (Either Text AuditResult)
+auditFileInterProc rt = auditFileWith (auditInterProc rt)
 
 -- | Helper for file auditing.
-auditFileWith :: (Text -> Text -> Either ParseError AuditResult)
-              -> FilePath -> IO (Either Text AuditResult)
+auditFileWith
+  :: (Text -> Text -> Either ParseError AuditResult)
+  -> FilePath -> IO (Either Text AuditResult)
 auditFileWith auditor path = do
   bs <- BS.readFile path
   case decodeUtf8' bs of
     Left err -> pure (Left (T.pack (show err)))
     Right src ->
       case auditor (T.pack path) src of
-        Left err -> pure (Left (T.pack (showParseError err)))
+        Left err ->
+          pure (Left (T.pack (showParseError err)))
         Right result -> pure (Right result)
 
--- | Parse an assembly file without analysis. Returns line count on success.
+-- | Parse an assembly file without analysis.
+-- Returns line count on success.
 parseFile :: FilePath -> IO (Either Text Int)
 parseFile path = do
   bs <- BS.readFile path
@@ -147,32 +167,42 @@ parseFile path = do
     Left err -> pure (Left (T.pack (show err)))
     Right src ->
       case parseAsm src of
-        Left err -> pure (Left (T.pack (showParseError err)))
+        Left err ->
+          pure (Left (T.pack (showParseError err)))
         Right lns -> pure (Right (length lns))
 
 -- | Audit assembly source with taint config.
-auditWithConfig :: TaintConfig -> Text -> Text -> Either ParseError AuditResult
-auditWithConfig tcfg name src = do
+auditWithConfig :: RuntimeConfig -> TaintConfig
+                -> Text -> Text
+                -> Either ParseError AuditResult
+auditWithConfig rt tcfg name src = do
   lns <- parseAsm src
-  let cfg = buildCFG lns
-  pure (checkCFGWithConfig tcfg name cfg)
+  let cfg = buildCFG rt lns
+  pure (checkCFGWithConfig rt tcfg name cfg)
 
 -- | Audit with inter-procedural analysis and taint config.
-auditInterProcWithConfig :: TaintConfig -> Text -> Text
-                         -> Either ParseError AuditResult
-auditInterProcWithConfig tcfg name src = do
+auditInterProcWithConfig
+  :: RuntimeConfig -> TaintConfig -> Text -> Text
+  -> Either ParseError AuditResult
+auditInterProcWithConfig rt tcfg name src = do
   lns <- parseAsm src
-  let cfg = buildCFG lns
-  pure (checkCFGInterProcWithConfig tcfg name cfg)
+  let cfg = buildCFG rt lns
+  pure (checkCFGInterProcWithConfig rt tcfg name cfg)
 
 -- | Audit an assembly file with taint config.
-auditFileWithConfig :: TaintConfig -> FilePath -> IO (Either Text AuditResult)
-auditFileWithConfig tcfg = auditFileWith (auditWithConfig tcfg)
+auditFileWithConfig :: RuntimeConfig -> TaintConfig
+                    -> FilePath
+                    -> IO (Either Text AuditResult)
+auditFileWithConfig rt tcfg =
+  auditFileWith (auditWithConfig rt tcfg)
 
--- | Audit an assembly file with inter-procedural analysis and taint config.
-auditFileInterProcWithConfig :: TaintConfig -> FilePath
-                             -> IO (Either Text AuditResult)
-auditFileInterProcWithConfig tcfg = auditFileWith (auditInterProcWithConfig tcfg)
+-- | Audit an assembly file with inter-procedural analysis
+-- and taint config.
+auditFileInterProcWithConfig
+  :: RuntimeConfig -> TaintConfig -> FilePath
+  -> IO (Either Text AuditResult)
+auditFileInterProcWithConfig rt tcfg =
+  auditFileWith (auditInterProcWithConfig rt tcfg)
 
 -- | Load a taint config from a JSON file.
 loadTaintConfig :: FilePath -> IO (Either Text TaintConfig)
@@ -182,21 +212,24 @@ loadTaintConfig path = do
     Left err -> pure (Left (T.pack err))
     Right cfg -> pure (Right cfg)
 
--- | Scan an assembly file for non-constant-time instructions.
--- Returns a LineMap (for GHC runtime classification) and the findings.
+-- | Scan an assembly file for non-constant-time
+-- instructions. Returns a LineMap (for runtime
+-- classification) and the findings.
 scanNctFile
-  :: FilePath
-  -> IO (Either Text (LineMap, Map.Map Text [NctFinding]))
-scanNctFile path = do
+  :: RuntimeConfig -> FilePath
+  -> IO (Either Text
+           (LineMap, Map.Map Text [NctFinding]))
+scanNctFile rt path = do
   bs <- BS.readFile path
   case decodeUtf8' bs of
     Left err -> pure (Left (T.pack (show err)))
     Right src ->
       case parseAsm src of
-        Left err -> pure (Left (T.pack (showParseError err)))
+        Left err ->
+          pure (Left (T.pack (showParseError err)))
         Right lns ->
           let lineMap = buildLineMap lns
-              findings = scanNct lns
+              findings = scanNct rt lns
           in  pure (Right (lineMap, findings))
 
 -- | Result of symbol-focused NCT scan.
@@ -206,39 +239,46 @@ data SymbolScanResult = SymbolScanResult
   , ssrReachable    :: !Int
   -- ^ Number of reachable symbols (including root)
   , ssrLineMap      :: !LineMap
-  -- ^ Line map for GHC runtime classification
+  -- ^ Line map for runtime classification
   , ssrFindings     :: !(Map.Map Text [NctFinding])
   -- ^ Findings filtered to reachable symbols only
   }
 
--- | Scan an assembly file for NCT instructions, focused on a specific symbol.
+-- | Scan an assembly file for NCT instructions, focused
+-- on a specific symbol.
 --
--- Uses call graph analysis to find all symbols reachable from the given
--- root symbol and returns findings only for those symbols.
+-- Uses call graph analysis to find all symbols reachable
+-- from the given root symbol and returns findings only for
+-- those symbols.
 --
--- Returns 'Left' if parsing fails or the symbol doesn't exist.
+-- Returns 'Left' if parsing fails or the symbol doesn't
+-- exist.
 scanNctFileForSymbol
-  :: Text      -- ^ Root symbol to analyze
+  :: RuntimeConfig
+  -> Text      -- ^ Root symbol to analyze
   -> FilePath  -- ^ Assembly file path
   -> IO (Either Text SymbolScanResult)
-scanNctFileForSymbol rootSym path = do
+scanNctFileForSymbol rt rootSym path = do
   bs <- BS.readFile path
   case decodeUtf8' bs of
     Left err -> pure (Left (T.pack (show err)))
     Right src ->
       case parseAsm src of
-        Left err -> pure (Left (T.pack (showParseError err)))
+        Left err ->
+          pure (Left (T.pack (showParseError err)))
         Right lns -> do
-          let callGraph = CG.buildCallGraph lns
+          let callGraph = CG.buildCallGraph rt lns
           if not (symbolExists rootSym callGraph)
-            then pure (Left ("symbol not found: " <> rootSym))
+            then pure (Left
+              ("symbol not found: " <> rootSym))
             else do
-              let reachable = reachableSymbols rootSym callGraph
+              let reachable =
+                    reachableSymbols rootSym callGraph
                   lineMap = buildLineMap lns
-                  allFindings = scanNct lns
-                  -- Filter to only reachable symbols
+                  allFindings = scanNct rt lns
                   filtered = Map.filterWithKey
-                    (\sym _ -> Set.member sym reachable) allFindings
+                    (\sym _ -> Set.member sym reachable)
+                    allFindings
               pure $ Right $ SymbolScanResult
                 { ssrRootSymbol = rootSym
                 , ssrReachable  = Set.size reachable

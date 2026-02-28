@@ -12,8 +12,8 @@
 --
 -- Memory access validation for constant-time properties.
 --
--- Checks that all memory accesses use public base registers and
--- constant (or properly masked) offsets.
+-- Checks that all memory accesses use public base registers
+-- and constant (or properly masked) offsets.
 
 module Audit.AArch64.Check (
     checkLine
@@ -25,8 +25,11 @@ module Audit.AArch64.Check (
   , AuditResult(..)
   ) where
 
-import Audit.AArch64.CFG (BasicBlock(..), CFG(..), cfgBlockCount, indexBlock,
-                          blockFunction)
+import Audit.AArch64.CFG
+  ( BasicBlock(..), CFG(..)
+  , cfgBlockCount, indexBlock, blockFunction
+  )
+import Audit.AArch64.Runtime (RuntimeConfig)
 import Audit.AArch64.Taint
 import Audit.AArch64.Types
   ( Reg(..), Instr(..), Line(..), AddrMode(..)
@@ -50,9 +53,12 @@ data AuditResult = AuditResult
 
 instance Semigroup AuditResult where
   a <> b = AuditResult
-    { arViolations = arViolations a ++ arViolations b
-    , arLinesChecked = arLinesChecked a + arLinesChecked b
-    , arMemoryAccesses = arMemoryAccesses a + arMemoryAccesses b
+    { arViolations =
+        arViolations a ++ arViolations b
+    , arLinesChecked =
+        arLinesChecked a + arLinesChecked b
+    , arMemoryAccesses =
+        arMemoryAccesses a + arMemoryAccesses b
     }
 
 instance Monoid AuditResult where
@@ -65,41 +71,52 @@ checkLine sym st l = case lineInstr l of
   Just instr -> case getMemoryAccess instr of
     Nothing -> AuditResult [] 1 0
     Just addr ->
-      let violations = checkAddrMode sym (lineNum l) instr addr st
+      let violations =
+            checkAddrMode sym (lineNum l) instr addr st
       in  AuditResult violations 1 1
 
 -- | Check a basic block, threading taint state.
--- Uses strict counters and cons-accumulation for violations.
-checkBlock :: Text -> TaintState -> [Line] -> (AuditResult, TaintState)
-checkBlock sym st0 lns = go [] 0 0 st0 lns
+-- Uses strict counters and cons-accumulation for
+-- violations.
+checkBlock :: RuntimeConfig -> Text -> TaintState
+           -> [Line] -> (AuditResult, TaintState)
+checkBlock rt sym st0 lns = go [] 0 0 st0 lns
   where
     go !vs !lc !ma st [] =
       (AuditResult (reverse vs) lc ma, st)
     go !vs !lc !ma st (l:ls) =
       let (vs', ma') = checkLineStrict sym st l
-          st' = analyzeLine l st
-      in  go (foldl' (flip (:)) vs vs') (lc + 1) (ma + ma') st' ls
+          st' = analyzeLine rt l st
+      in  go (foldl' (flip (:)) vs vs')
+             (lc + 1) (ma + ma') st' ls
 
--- | Check a single line, returning violations and memory access count.
-checkLineStrict :: Text -> TaintState -> Line -> ([Violation], Int)
+-- | Check a single line, returning violations and
+-- memory access count.
+checkLineStrict :: Text -> TaintState -> Line
+                -> ([Violation], Int)
 checkLineStrict sym st l = case lineInstr l of
   Nothing -> ([], 0)
   Just instr -> case getMemoryAccess instr of
     Nothing -> ([], 0)
-    Just addr -> (checkAddrMode sym (lineNum l) instr addr st, 1)
+    Just addr ->
+      (checkAddrMode sym (lineNum l) instr addr st, 1)
 
 -- | Check entire CFG with inter-block dataflow.
 -- Runs fixpoint dataflow to propagate taint across blocks.
-checkCFG :: Text -> CFG -> AuditResult
-checkCFG sym cfg =
-  let inStates = runDataflow cfg
+checkCFG :: RuntimeConfig -> Text -> CFG -> AuditResult
+checkCFG rt sym cfg =
+  let inStates = runDataflow rt cfg
       nBlocks = cfgBlockCount cfg
+      baseState = initTaintState rt
   in  mconcat
-        [ fst (checkBlock blockSym inState (bbLines bb))
+        [ fst (checkBlock rt blockSym inState
+                 (bbLines bb))
         | idx <- [0..nBlocks-1]
         , let bb = indexBlock cfg idx
               blockSym = maybe sym id (bbLabel bb)
-              inState = IM.findWithDefault initTaintState idx inStates
+              inState =
+                IM.findWithDefault baseState
+                  idx inStates
         ]
 
 -- | Extract memory address from a load/store instruction.
@@ -142,7 +159,8 @@ getMemoryAccess instr = case instr of
   _               -> Nothing
 
 -- | Check an addressing mode for violations.
-checkAddrMode :: Text -> Int -> Instr -> AddrMode -> TaintState -> [Violation]
+checkAddrMode :: Text -> Int -> Instr -> AddrMode
+              -> TaintState -> [Violation]
 checkAddrMode sym ln instr addr st = case addr of
   BaseImm base _ ->
     checkBase sym ln instr base st
@@ -160,7 +178,8 @@ checkAddrMode sym ln instr addr st = case addr of
     checkIndex sym ln instr idx st
 
   BaseSymbol base _ ->
-    -- Symbol offset is constant (compile-time), only check base
+    -- Symbol offset is constant (compile-time),
+    -- only check base
     checkBase sym ln instr base st
 
   PreIndex base _ ->
@@ -174,56 +193,75 @@ checkAddrMode sym ln instr addr st = case addr of
     []
 
 -- | Check that base register is public.
--- If taint is Unknown, check provenance to see if we can upgrade to Public.
--- Provenance upgrade is only allowed for pointer-kind registers to prevent
--- laundering scalar indices through provenance.
-checkBase :: Text -> Int -> Instr -> Reg -> TaintState -> [Violation]
+-- If taint is Unknown, check provenance to see if we can
+-- upgrade to Public. Provenance upgrade is only allowed
+-- for pointer-kind registers to prevent laundering scalar
+-- indices through provenance.
+checkBase :: Text -> Int -> Instr -> Reg
+          -> TaintState -> [Violation]
 checkBase sym ln instr base st =
   case getTaint base st of
     Public  -> []
-    Secret  -> [Violation sym ln instr (SecretBase base)]
+    Secret  ->
+      [Violation sym ln instr (SecretBase base)]
     Unknown ->
-      -- Only upgrade via provenance if register has pointer kind
+      -- Only upgrade via provenance if register has
+      -- pointer kind
       case (getProvenance base st, getKind base st) of
-        (ProvPublic, KindPtr) -> []  -- Pointer provenance proves safety
-        _                     -> [Violation sym ln instr (UnknownBase base)]
+        (ProvPublic, KindPtr) -> []
+        _ ->
+          [Violation sym ln instr (UnknownBase base)]
 
 -- | Check that index register is public.
--- If taint is Unknown, check provenance to see if we can upgrade to Public.
--- Index registers should never be upgraded via provenance since they are
--- typically scalars, not pointers.
-checkIndex :: Text -> Int -> Instr -> Reg -> TaintState -> [Violation]
+-- If taint is Unknown, check provenance to see if we can
+-- upgrade to Public. Index registers should never be
+-- upgraded via provenance since they are typically scalars,
+-- not pointers.
+checkIndex :: Text -> Int -> Instr -> Reg
+           -> TaintState -> [Violation]
 checkIndex sym ln instr idx st =
   case getTaint idx st of
     Public  -> []
-    Secret  -> [Violation sym ln instr (SecretIndex idx)]
-    Unknown -> [Violation sym ln instr (UnknownIndex idx)]
-    -- No provenance upgrade for indices - they are scalar values
+    Secret  ->
+      [Violation sym ln instr (SecretIndex idx)]
+    Unknown ->
+      [Violation sym ln instr (UnknownIndex idx)]
+    -- No provenance upgrade for indices
 
 -- | Check entire CFG with inter-procedural analysis.
--- Uses whole-file dataflow with summaries to propagate taint across
--- tail call boundaries.
-checkCFGInterProc :: Text -> CFG -> AuditResult
-checkCFGInterProc sym cfg =
-  let summaries = runInterProc cfg
-      -- Use empty config with whole-file dataflow
+-- Uses whole-file dataflow with summaries to propagate
+-- taint across tail call boundaries.
+checkCFGInterProc :: RuntimeConfig -> Text -> CFG
+                  -> AuditResult
+checkCFGInterProc rt sym cfg =
+  let summaries = runInterProc rt cfg
       emptyConfig = TaintConfig Map.empty True
-      inStates = runDataflowWithConfigAndSummaries emptyConfig summaries cfg
+      inStates =
+        runDataflowWithConfigAndSummaries rt emptyConfig
+          summaries cfg
       nBlocks = cfgBlockCount cfg
+      baseState = initTaintState rt
   in  mconcat
-        [ fst (checkBlockWithSummary blockSym summaries inState (bbLines bb))
+        [ fst (checkBlockWithSummary rt blockSym
+                 summaries inState (bbLines bb))
         | idx <- [0..nBlocks-1]
         , let bb = indexBlock cfg idx
-              -- Use enclosing function label, not block label
-              blockSym = fromMaybe sym (blockFunction cfg idx)
-              inState = IM.findWithDefault initTaintState idx inStates
+              blockSym =
+                fromMaybe sym (blockFunction cfg idx)
+              inState =
+                IM.findWithDefault baseState
+                  idx inStates
         ]
 
 -- | Check a block using summaries for calls.
--- Uses strict counters and cons-accumulation for violations.
-checkBlockWithSummary :: Text -> Map.Map Text FuncSummary -> TaintState
-                      -> [Line] -> (AuditResult, TaintState)
-checkBlockWithSummary sym summaries st0 lns = go [] 0 0 st0 lns
+-- Uses strict counters and cons-accumulation for
+-- violations.
+checkBlockWithSummary
+  :: RuntimeConfig -> Text -> Map.Map Text FuncSummary
+  -> TaintState -> [Line]
+  -> (AuditResult, TaintState)
+checkBlockWithSummary rt sym summaries st0 lns =
+  go [] 0 0 st0 lns
   where
     go !vs !lc !ma st [] =
       (AuditResult (reverse vs) lc ma, st)
@@ -232,40 +270,55 @@ checkBlockWithSummary sym summaries st0 lns = go [] 0 0 st0 lns
           st' = case lineInstr l of
             Nothing -> st
             Just instr -> case instr of
-              Bl target -> case Map.lookup target summaries of
-                Just summ -> applySummary summ st
-                Nothing   -> analyzeLine l st
-              _ -> analyzeLine l st
-      in  go (foldl' (flip (:)) vs vs') (lc + 1) (ma + ma') st' ls
+              Bl target ->
+                case Map.lookup target summaries of
+                  Just summ -> applySummary summ st
+                  Nothing   -> analyzeLine rt l st
+              _ -> analyzeLine rt l st
+      in  go (foldl' (flip (:)) vs vs')
+             (lc + 1) (ma + ma') st' ls
 
 -- | Check entire CFG with taint config.
-checkCFGWithConfig :: TaintConfig -> Text -> CFG -> AuditResult
-checkCFGWithConfig tcfg sym cfg =
-  let inStates = runDataflowWithConfig tcfg cfg
+checkCFGWithConfig :: RuntimeConfig -> TaintConfig
+                   -> Text -> CFG -> AuditResult
+checkCFGWithConfig rt tcfg sym cfg =
+  let inStates = runDataflowWithConfig rt tcfg cfg
       nBlocks = cfgBlockCount cfg
+      baseState = initTaintState rt
   in  mconcat
-        [ fst (checkBlock blockSym inState (bbLines bb))
+        [ fst (checkBlock rt blockSym inState
+                 (bbLines bb))
         | idx <- [0..nBlocks-1]
         , let bb = indexBlock cfg idx
-              -- Use enclosing function label, not block label
-              blockSym = fromMaybe sym (blockFunction cfg idx)
-              inState = IM.findWithDefault initTaintState idx inStates
+              blockSym =
+                fromMaybe sym (blockFunction cfg idx)
+              inState =
+                IM.findWithDefault baseState
+                  idx inStates
         ]
 
--- | Check entire CFG with inter-procedural analysis and taint config.
--- Uses whole-file dataflow with summaries to properly propagate taint
--- across tail call boundaries.
-checkCFGInterProcWithConfig :: TaintConfig -> Text -> CFG -> AuditResult
-checkCFGInterProcWithConfig tcfg sym cfg =
-  let summaries = runInterProcWithConfig tcfg cfg
-      -- Run whole-file dataflow with config seeding AND summary application
-      inStates = runDataflowWithConfigAndSummaries tcfg summaries cfg
+-- | Check entire CFG with inter-procedural analysis
+-- and taint config. Uses whole-file dataflow with
+-- summaries to properly propagate taint across tail
+-- call boundaries.
+checkCFGInterProcWithConfig
+  :: RuntimeConfig -> TaintConfig -> Text -> CFG
+  -> AuditResult
+checkCFGInterProcWithConfig rt tcfg sym cfg =
+  let summaries = runInterProcWithConfig rt tcfg cfg
+      inStates =
+        runDataflowWithConfigAndSummaries rt tcfg
+          summaries cfg
       nBlocks = cfgBlockCount cfg
+      baseState = initTaintState rt
   in  mconcat
-        [ fst (checkBlockWithSummary blockSym summaries inState (bbLines bb))
+        [ fst (checkBlockWithSummary rt blockSym
+                 summaries inState (bbLines bb))
         | idx <- [0..nBlocks-1]
         , let bb = indexBlock cfg idx
-              -- Use enclosing function label, not block label
-              blockSym = fromMaybe sym (blockFunction cfg idx)
-              inState = IM.findWithDefault initTaintState idx inStates
+              blockSym =
+                fromMaybe sym (blockFunction cfg idx)
+              inState =
+                IM.findWithDefault baseState
+                  idx inStates
         ]
