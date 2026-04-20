@@ -1,5 +1,5 @@
 {
   "_mul_wnaf_info": {
-    "stg_secret": [8, 152]
+    "secret_pointee": ["X23"]
   }
 }
