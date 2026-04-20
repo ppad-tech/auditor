@@ -2,8 +2,8 @@
 
 ![](https://img.shields.io/badge/license-MIT-brightgreen)
 
-A Haskell tool for static analysis of AArch64 assembly, focused on
-constant-time auditing for cryptographic code.
+A research-grade Haskell tool for static analysis of AArch64 assembly,
+focused on constant-time auditing for cryptographic code.
 
 ## Overview
 
