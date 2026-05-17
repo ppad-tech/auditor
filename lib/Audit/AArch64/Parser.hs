@@ -398,9 +398,27 @@ pOperand :: Parser Operand
 pOperand = choice
   [ try (OpAddr <$> pAddrMode)
   , try pRegOrShiftedReg
-  , OpImm <$> pImm
+  , OpImm <$> pImmShifted
   , OpLabel <$> pSymbolRef
   ]
+
+-- | Like pImm but accepts the AArch64 shifted-immediate form
+-- (e.g., @#16, lsl #12@) and folds the shift into the value.
+--
+-- In practice AArch64 only encodes @lsl #0@ or @lsl #12@ on uimm12
+-- fields (e.g., add/adds/sub/subs/cmp/cmn shifted-immediate); LSR/ASR
+-- never appear in this position. We accept them defensively and treat
+-- both as floor division (semantically equivalent to ASR for the
+-- small non-negative values these fields hold).
+pImmShifted :: Parser Integer
+pImmShifted = do
+  n <- pImm
+  mSh <- optional (try (pComma *> pShift))
+  pure $ case mSh of
+    Nothing       -> n
+    Just (LSL k)  -> n * (2 ^ k)
+    Just (LSR k)  -> n `div` (2 ^ k)
+    Just (ASR k)  -> n `div` (2 ^ k)
 
 -- Parse register once, then optionally check for shift suffix.
 pRegOrShiftedReg :: Parser Operand

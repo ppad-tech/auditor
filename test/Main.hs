@@ -129,6 +129,20 @@ parserTests = testGroup "Parser" [
             other -> assertFailure $
               "unexpected: " ++ show other
 
+  , testCase "parse shifted immediate operand" $ do
+      -- regression: `cmp x8, #16, lsl #12` is the uimm12
+      -- shifted-immediate form (16 << 12 = 65536). The
+      -- parser must fold the shift into the literal.
+      let src = "cmp x8, #16, lsl #12\n"
+      case parseAsm src of
+        Left e -> assertFailure $
+          "parse failed: " ++ show e
+        Right lns ->
+          case lineInstr (safeHead lns) of
+            Just (Cmp X8 (OpImm 65536)) -> pure ()
+            other -> assertFailure $
+              "unexpected: " ++ show other
+
   , testCase "parse plain register operand" $ do
       let src = "add x0, x1, x2\n"
       case parseAsm src of
