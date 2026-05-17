@@ -425,16 +425,14 @@ pImmShiftOp = lexeme $ choice
   , (,) ShA <$> (string' "asr" *> sc *> pShiftAmt)
   ]
 
--- Parse register once, then optionally check for
--- shift or extend suffix.
+-- Parse register once, then optionally check for shift suffix.
 pRegOrShiftedReg :: Parser Operand
 pRegOrShiftedReg = do
   r <- pReg
-  mMod <- optional (pComma *> pShiftOrExtend)
-  pure $ case mMod of
-    Just (Left sh)  -> OpShiftedReg r sh
-    Just (Right ex) -> OpExtendedReg r ex
-    Nothing         -> OpReg r
+  mShift <- optional (pComma *> pShift)
+  pure $ case mShift of
+    Just sh -> OpShiftedReg r sh
+    Nothing -> OpReg r
 
 pImm :: Parser Integer
 pImm = lexeme $ do
